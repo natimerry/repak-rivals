@@ -41,7 +41,7 @@ pub fn unpack_dir(aes_key: retoc::AesKey, args: UnpackDirArgs) -> Result<(), Str
         legacy_paks,
         incomplete_iostore,
         ..
-    } = scan_directory_packages(&args.input);
+    } = scan_directory_packages(&args.input, None);
     if iostore.is_empty() && legacy_paks.is_empty() && incomplete_iostore.is_empty() {
         return Err(format!("No packages found below {}", args.input.display()));
     }

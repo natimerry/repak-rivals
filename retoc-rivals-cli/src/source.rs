@@ -77,7 +77,7 @@ pub fn classify_path(path: &Path) -> Result<PackageSource, String> {
         if has_uasset(path) {
             return Ok(PackageSource::RawDirectory(path.to_path_buf()));
         }
-        let scan = scan_directory_packages(path);
+        let scan = scan_directory_packages(path, None);
         scan.ensure_complete_iostore()?;
         if !scan.iostore.is_empty() || !scan.legacy_paks.is_empty() || !scan.archives.is_empty() {
             return Ok(PackageSource::DirectoryPackages {
@@ -140,12 +140,16 @@ fn classify_package_file(path: &Path) -> Result<PackageSource, IncompleteIoStore
     }
 }
 
-pub fn scan_directory_packages(dir: &Path) -> DirectoryScan {
+pub fn scan_directory_packages(dir: &Path, excluded_subtree: Option<&Path>) -> DirectoryScan {
     let mut seen_iostore = HashSet::new();
     let mut seen_incomplete_iostore = HashSet::new();
     let mut scan = DirectoryScan::default();
 
-    for entry in WalkDir::new(dir).into_iter().filter_map(Result::ok) {
+    for entry in WalkDir::new(dir)
+        .into_iter()
+        .filter_entry(|entry| Some(entry.path()) != excluded_subtree)
+        .filter_map(Result::ok)
+    {
         if !entry.file_type().is_file() {
             continue;
         }
