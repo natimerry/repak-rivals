@@ -111,22 +111,29 @@ pub fn pack_dir(crypto: PackCrypto, args: PackDirArgs) -> Result<(), String> {
         "Scanning {} for mods, packages, and archives",
         args.input.display()
     );
-    let (iostore, legacy_paks, archives) = scan_directory_packages(&args.input);
+    let mut scan = scan_directory_packages(&args.input);
     let raw_dirs = scan_raw_mod_dirs(&args.input, pack_args.strip);
     let raw_roots = raw_dirs
         .iter()
         .map(|path| path.as_path())
         .collect::<Vec<_>>();
 
-    let iostore = iostore
+    scan.incomplete_iostore
+        .retain(|package| !is_under_any(&package.stem, &raw_roots));
+    scan.ensure_complete_iostore()?;
+
+    let iostore = scan
+        .iostore
         .into_iter()
         .filter(|package| !is_under_any(&package.utoc, &raw_roots))
         .collect::<Vec<_>>();
-    let legacy_paks = legacy_paks
+    let legacy_paks = scan
+        .legacy_paks
         .into_iter()
         .filter(|pak| !is_under_any(pak, &raw_roots))
         .collect::<Vec<_>>();
-    let archives = archives
+    let archives = scan
+        .archives
         .into_iter()
         .filter(|archive| !is_under_any(archive, &raw_roots))
         .collect::<Vec<_>>();
