@@ -214,13 +214,15 @@ pub fn repack_iostore_direct(
     if !companion.is_file() {
         // The direct repack only writes .utoc/.ucas; carry the original companion pak over.
         let source_pak = pak.mod_path.with_extension("pak");
-        if source_pak.is_file() {
-            std::fs::copy(&source_pak, &companion)?;
-        }
+        std::fs::copy(&source_pak, &companion).map_err(|error| {
+            repak::Error::Other(format!(
+                "Could not copy {} to {}: {error}",
+                source_pak.display(),
+                companion.display()
+            ))
+        })?;
     }
-    if companion.is_file() {
-        super::pak_files::rewrite_unsupported_companion_pak(&companion)?;
-    }
+    super::pak_files::rewrite_unsupported_companion_pak(&companion)?;
     info!(reused_blocks = stats.reused_blocks, recompressed_blocks = stats.recompressed_blocks, "Direct IoStore repack complete");
     Ok(true)
 }

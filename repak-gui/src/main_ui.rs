@@ -3130,7 +3130,7 @@ let create_button = Button::new(RichText::new("Create").color(Color32::WHITE))
 
     #[instrument(skip(self, ctx))]
     fn check_drop(&mut self, ctx: &egui::Context) {
-        if !self.game_path.is_dir() {
+        if self.file_drop_viewport_open || !self.game_path.is_dir() {
             return;
         }
         ctx.input(|i| {
@@ -3187,14 +3187,16 @@ let create_button = Button::new(RichText::new("Create").color(Color32::WHITE))
     fn show_menu_bar(&mut self, ui: &mut egui::Ui) -> Result<(), repak::Error> {
         egui::menu::bar(ui, |ui| {
             ui.menu_button("File", |ui| {
-                let msg = match self.game_path.is_dir() {
-                    true => "Drop mod files here",
-                    false => "Choose a game directory first!!!",
+                let can_open_install = self.game_path.is_dir() && !self.file_drop_viewport_open;
+                let msg = if self.file_drop_viewport_open {
+                    "Close the current install window first."
+                } else {
+                    "Choose a game directory first."
                 };
 
                 if ui
-                    .add_enabled(self.game_path.is_dir(), Button::new("Install mods"))
-                    .on_hover_text(msg)
+                    .add_enabled(can_open_install, Button::new("Install mods"))
+                    .on_disabled_hover_text(msg)
                     .clicked()
                 {
                     ui.close_menu(); // Closes the menu
@@ -3227,8 +3229,8 @@ let create_button = Button::new(RichText::new("Create").color(Color32::WHITE))
                 }
 
                 if ui
-                    .add_enabled(self.game_path.is_dir(), Button::new("Pack folder"))
-                    .on_hover_text(msg)
+                    .add_enabled(can_open_install, Button::new("Pack folder"))
+                    .on_disabled_hover_text(msg)
                     .clicked()
                 {
                     ui.close_menu(); // Closes the menu
@@ -3575,13 +3577,19 @@ impl eframe::App for RepakModManager {
         self.maybe_show_unstrip_prompt();
         self.show_unstrip_window(ctx);
 
-        let mut collect_pak = false;
-
         if !self.file_drop_viewport_open && self.install_mod_dialog.is_some() {
             self.install_mod_dialog = None;
         }
+        let install_finished = self
+            .install_mod_dialog
+            .as_mut()
+            .is_some_and(|install| install.poll_install(ctx));
+        let install_running = self
+            .install_mod_dialog
+            .as_ref()
+            .is_some_and(ModInstallRequest::is_installing);
 
-        if self.install_mod_dialog.is_none() {
+        if !install_running {
             if let Some(ref receiver) = &self.receiver {
                 while let Ok(event) = receiver.try_recv() {
                     match event.kind {
@@ -3597,18 +3605,13 @@ impl eframe::App for RepakModManager {
                 }
             }
         }
-        // if install_mod_dialog is open we dont want to listen to events
-
-        if self
-            .pending_refresh_at
-            .is_some_and(|deadline| Instant::now() >= deadline)
+        if install_finished
+            || (!install_running
+                && self
+                    .pending_refresh_at
+                    .is_some_and(|deadline| Instant::now() >= deadline))
         {
             self.pending_refresh_at = None;
-            collect_pak = true;
-        }
-
-        if collect_pak {
-            trace!("Filesystem watcher requested mod refresh");
             self.collect_pak_files();
         }
 
@@ -3650,7 +3653,14 @@ impl eframe::App for RepakModManager {
         });
 
         if ctx.input(|i| i.viewport().close_requested()) {
-            if let Err(e) = self.save_state() {
+            if let Some(install) = self
+                .install_mod_dialog
+                .as_ref()
+                .filter(|install| install.is_installing())
+            {
+                install.request_stop();
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            } else if let Err(e) = self.save_state() {
                 warn!(error = %e, "Failed to save config while closing");
             }
         }
