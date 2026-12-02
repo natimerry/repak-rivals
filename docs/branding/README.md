@@ -27,7 +27,7 @@ All logo artwork is pure vector, with no fonts needed to open the SVGs.
 - **Minimum size:** mark 16 px; horizontal lockup 160 px wide. Use the single-colour cut below 24 px.
 - **Never retype the logo** in live Montserrat — its R, P and S are custom. Montserrat is for headings only.
 - **Never set the mark beside the wordmark.** Use the mark alone (icons, avatars) *or* a lockup.
-- **Colour:** Rival Red `#FD2A1D`, Fold Red `#A80407`, Ink `#101010`, Panel `#181818`, HUD Line `#42423F`, Bone `#FDF2E6`.
+- **Colour:** Rival Red `#DE584F`, Fold Red `#952F2D`, Ink `#101010`, Panel `#181818`, HUD Line `#42423F`, Bone `#FDF2E6`.
 - **Geometry:** 45° for cuts and chamfers, 55.5° (the leg's "drive angle") for diagonals in the HUD brackets.
 - **Single colour:** keep the whole silhouette and cut a 6-unit gap along the crease. Never just drop the fold.
 
