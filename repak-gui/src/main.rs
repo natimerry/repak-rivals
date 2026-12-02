@@ -14,10 +14,10 @@ mod utils;
 pub mod ios_widget;
 mod utoc_utils;
 mod welcome;
-use crate::install_mod::install_mod_logic::install_mods_in_viewport;
 use crate::install_mod::install_mod_logic::iotoc::{
     convert_directory_to_iostore, to_legacy_uasset_fast_batch,
 };
+use crate::install_mod::install_mod_logic::{install_mods_in_viewport, InstallOutcome};
 use crate::install_mod::map_to_mods_internal;
 use crate::main_ui::{setup_custom_style, RepakModManager};
 use crate::utils::SkinEntry;
@@ -413,6 +413,7 @@ fn run_fix_kawaii_physics_cli() -> Result<(), String> {
     fs::create_dir_all(&fixed_mods_dir)
         .map_err(|e| format!("Failed to create {}: {e}", fixed_mods_dir.display()))?;
 
+    let mut failures = Vec::new();
     for (idx, extracted_dir) in extracted_dirs.into_iter().enumerate() {
         let mod_name = extracted_dir
             .file_stem()
@@ -443,7 +444,7 @@ fn run_fix_kawaii_physics_cli() -> Result<(), String> {
             installable_mod.default_hidden_material_patch = false;
         }
 
-        install_mods_in_viewport(
+        let results = install_mods_in_viewport(
             &mut mods,
             &mod_output_dir,
             Arc::new(AtomicI32::new(0)),
@@ -451,6 +452,18 @@ fn run_fix_kawaii_physics_cli() -> Result<(), String> {
             &None,
             &Some(kawaii_physics_usmap.clone()),
         );
+        for result in results {
+            if let InstallOutcome::Failed(error) = result.outcome {
+                failures.push(format!("{}: {error}", result.mod_name));
+            }
+        }
+    }
+
+    if !failures.is_empty() {
+        return Err(format!(
+            "Failed to rebuild one or more mods:\n{}",
+            failures.join("\n")
+        ));
     }
 
     println!("Wrote fixed mods to {}", fixed_mods_dir.display());
