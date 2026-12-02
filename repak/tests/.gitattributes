@@ -1,2 +1,2 @@
 pack/**/*.txt text eol=lf
-packs/*.pak -text
+*.pak -text

@@ -205,7 +205,7 @@ fn reads_reference_rivals_v5_with_encrypted_index_and_payload() {
     // This V5 fixture contains one 16-byte synthetic file. Its stored bytes and
     // index were encrypted with .NET AES using the Rivals byte ordering and the
     // fixed test key above, independently of PakWriter.
-    let bytes: &[u8] = include_bytes!("packs/pack_rivals_v5_encrypted.pak");
+    let bytes: &[u8] = include_bytes!("fixtures/rivals-v5-encrypted.pak");
     assert!(PakBuilder::new().reader(&mut Cursor::new(bytes)).is_err());
 
     let mut reader = Cursor::new(bytes);
