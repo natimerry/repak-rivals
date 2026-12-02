@@ -1,6 +1,8 @@
 # repak-rivals
 
-![Folded red R and Repak Rivals wordmark](docs/assets/repak-rivals-banner.jpg)
+![Repak Rivals wordmark](docs/branding/social/png/header_2172x724.png)
+
+[Brand assets and usage guide](docs/branding/README.md)
 
 Marvel Rivals mod packaging, conversion, extraction, inspection, and install toolset.
 
