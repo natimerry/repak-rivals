@@ -53,16 +53,14 @@ struct LibraryPalette {
     selected: Color32,
     selected_outline: Color32,
     outline: Color32,
-    primary: Color32,
-    on_primary: Color32,
 }
 
 impl LibraryPalette {
+    const INK: Color32 = Color32::from_rgb(16, 16, 16);
     const BONE: Color32 = Color32::from_rgb(253, 242, 230);
     const RIVAL_RED: Color32 = Color32::from_rgb(222, 88, 79);
 
     fn new(pink: bool) -> Self {
-        const INK: Color32 = Color32::from_rgb(16, 16, 16);
         const FOLD_RED: Color32 = Color32::from_rgb(149, 47, 45);
         if pink {
             Self {
@@ -71,18 +69,14 @@ impl LibraryPalette {
                 selected: Color32::from_rgb(252, 222, 227),
                 selected_outline: FOLD_RED,
                 outline: Color32::from_rgb(225, 202, 203),
-                primary: FOLD_RED,
-                on_primary: Self::BONE,
             }
         } else {
             Self {
-                surface: INK,
+                surface: Self::INK,
                 panel: Color32::from_rgb(24, 24, 24),
                 selected: Color32::from_rgb(41, 38, 35),
                 selected_outline: Color32::from_rgb(191, 180, 168),
                 outline: Color32::from_rgb(66, 66, 63),
-                primary: Self::RIVAL_RED,
-                on_primary: INK,
             }
         }
     }
@@ -3569,64 +3563,106 @@ let create_button = Button::new(RichText::new("Create").color(Color32::WHITE))
                         }
                     }
                 });
-                flex_ui.add_ui(item(), |ui| {
-                    let disabled_reason = self.install_disabled_reason();
-                    let icon = egui::Image::new(egui::include_image!("../icons/arrow-to-tray.svg"))
-                        .fit_to_exact_size(egui::vec2(16.0, 16.0))
-                        .tint(palette.on_primary);
-                    let button = Button::image_and_text(
-                        icon,
-                        RichText::new("Install mods").strong().color(palette.on_primary),
-                    )
-                    .fill(palette.primary)
-                    .min_size(egui::vec2(0.0, 32.0));
-                    if ui
-                        .add_enabled(disabled_reason.is_none(), button)
-                        .on_disabled_hover_text(disabled_reason.unwrap_or_default())
-                        .clicked()
-                    {
-                        self.pick_install_files();
-                    }
-                });
-                flex_ui.add_ui(item(), |ui| {
-                    let launch_check = self
-                        .launch_game_paths
-                        .get_or_insert_with(crate::launch_game::detect_game_launch_paths);
-                    let (launch_enabled, hover_text) = match &launch_check {
-                        Ok(paths) => (
-                            true,
-                            format!(
-                                "Launch Marvel Rivals via Steam ({})",
-                                paths.paks_path.display()
-                            ),
-                        ),
-                        Err(e) => (false, e.clone()),
-                    };
-
-                    let icon = egui::Image::new(egui::include_image!("../icons/play.svg"))
-                        .fit_to_exact_size(egui::vec2(16.0, 16.0))
-                        .tint(ui.visuals().text_color());
-                    let button = Button::image_and_text(icon, "Launch Game")
-                        .min_size(egui::vec2(0.0, 32.0));
-                    let response = ui
-                        .add_enabled(launch_enabled, button)
-                        .on_hover_text(hover_text);
-
-                    if response.clicked() {
-                        match crate::launch_game::launch_detected_game() {
-                            Ok(()) => info!("Launch game requested"),
-                            Err(e) => {
-                                error!(error = %e, "Failed to launch game");
-                                rfd::MessageDialog::new()
-                                    .set_buttons(MessageButtons::Ok)
-                                    .set_title("Failed to launch game")
-                                    .set_description(e)
-                                    .show();
-                            }
-                        }
-                    }
-                });
+                flex_ui.add_ui(item(), |ui| self.show_library_toolbar_actions(ui, palette));
             });
+    }
+
+    fn show_library_toolbar_actions(&mut self, ui: &mut egui::Ui, palette: LibraryPalette) {
+        let spacing = ui.spacing_mut();
+        spacing.button_padding = egui::vec2(12.0, 6.0);
+        spacing.icon_spacing = 8.0;
+        spacing.item_spacing.x = 8.0;
+        let widgets = &mut ui.visuals_mut().widgets;
+        widgets.inactive.expansion = 0.0;
+        widgets.hovered.expansion = 0.0;
+        widgets.active.expansion = 0.0;
+        widgets.noninteractive.expansion = 0.0;
+
+        let button = |image, label: RichText, color| {
+            let icon = egui::Image::new(image)
+                .fit_to_exact_size(egui::vec2(16.0, 16.0))
+                .tint(color);
+            Button::image_and_text(icon, label.color(color))
+                .corner_radius(5)
+                .min_size(egui::vec2(0.0, 34.0))
+        };
+        let add = |ui: &mut egui::Ui, enabled, button, focus_color| {
+            let response = ui
+                .add_enabled(enabled, button)
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            if response.has_focus() {
+                ui.painter().rect_stroke(
+                    response.rect.shrink(3.0),
+                    3,
+                    Stroke::new(1.0_f32, focus_color),
+                    egui::StrokeKind::Inside,
+                );
+            }
+            response
+        };
+
+        ui.horizontal(|ui| {
+            ui.add_space(6.0);
+            let install_disabled_reason = self.install_disabled_reason();
+            let install = button(
+                egui::include_image!("../icons/arrow-to-tray.svg"),
+                RichText::new("Install mods").strong(),
+                LibraryPalette::INK,
+            )
+            .fill(LibraryPalette::RIVAL_RED)
+            .stroke(Stroke::NONE);
+            if add(ui, install_disabled_reason.is_none(), install, LibraryPalette::INK)
+                .on_disabled_hover_text(install_disabled_reason.unwrap_or_default())
+                .clicked()
+            {
+                self.pick_install_files();
+            }
+
+            let launch_check = self
+                .launch_game_paths
+                .get_or_insert_with(crate::launch_game::detect_game_launch_paths);
+            let (launch_enabled, hover_text) = match launch_check {
+                Ok(paths) => (
+                    true,
+                    format!(
+                        "Launch Marvel Rivals via Steam ({})",
+                        paths.paks_path.display()
+                    ),
+                ),
+                Err(e) => (false, e.clone()),
+            };
+            let (foreground, outline) = if self.pink_theme {
+                (LibraryPalette::INK, Color32::from_rgb(118, 99, 95))
+            } else {
+                (LibraryPalette::BONE, palette.selected_outline)
+            };
+            let launch = button(
+                egui::include_image!("../icons/play.svg"),
+                RichText::new("Launch Game"),
+                foreground,
+            )
+            .fill(Color32::TRANSPARENT)
+            .stroke(Stroke::new(1.0_f32, outline));
+            let response = add(ui, launch_enabled, launch, foreground);
+            let response = if launch_enabled {
+                response.on_hover_text(hover_text)
+            } else {
+                response.on_disabled_hover_text(hover_text)
+            };
+            if response.clicked() {
+                match crate::launch_game::launch_detected_game() {
+                    Ok(()) => info!("Launch game requested"),
+                    Err(e) => {
+                        error!(error = %e, "Failed to launch game");
+                        rfd::MessageDialog::new()
+                            .set_buttons(MessageButtons::Ok)
+                            .set_title("Failed to launch game")
+                            .set_description(e)
+                            .show();
+                    }
+                }
+            }
+        });
     }
 
     #[instrument(skip(pak_path), fields(has_utoc = pak_path.with_extension("utoc").exists(), has_ucas = pak_path.with_extension("ucas").exists()))]
@@ -4257,6 +4293,67 @@ mod tests {
     };
     use eframe::egui;
     use std::path::PathBuf;
+
+    #[test]
+    fn toolbar_actions_share_a_row_with_a_visible_disabled_launch_outline() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut app = RepakModManager {
+            game_path: folder.path().to_path_buf(),
+            launch_game_paths: Some(Err("Steam is unavailable".to_owned())),
+            ..Default::default()
+        };
+        let ctx = egui::Context::default();
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1_100.0, 650.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::TopBottomPanel::top("toolbar_test").show(ctx, |ui| {
+                    app.show_library_toolbar(ui, LibraryPalette::new(false));
+                });
+            },
+        );
+        let border_at = |label| {
+            let label_center = output
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.job.text == label => {
+                        Some(text.pos + text.galley.size() * 0.5)
+                    }
+                    _ => None,
+                })
+                .expect("toolbar action label should be visible");
+            output
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Rect(border)
+                        if (30.0..42.0).contains(&border.rect.height())
+                            && border.rect.width() < 220.0
+                            && border.rect.contains(label_center) =>
+                    {
+                        Some(border)
+                    }
+                    _ => None,
+                })
+                .expect("toolbar action frame should be visible")
+        };
+
+        let install = border_at("Install mods");
+        let launch = border_at("Launch Game");
+        assert_eq!(install.fill, LibraryPalette::RIVAL_RED);
+        assert_eq!(launch.fill, egui::Color32::TRANSPARENT);
+        assert!(launch.stroke.width > 0.0);
+        assert!((install.rect.height() - launch.rect.height()).abs() <= 1.0);
+        assert!((install.rect.center().y - launch.rect.center().y).abs() <= 1.0);
+        assert!(install.rect.right() < launch.rect.left());
+        assert!(launch.rect.right() >= 1_070.0);
+    }
 
     #[test]
     fn mod_library_keeps_the_toggle_inside_the_rail_with_long_metadata() {
