@@ -1,31 +1,43 @@
 # Build
 
-Build from workspace root.
+## Checkout
+
+Clone the repository with its `retoc-rivals` and `UAssetAPI` submodules.
+
+```console
+git clone --recurse-submodules https://github.com/natimerry/repak-rivals.git
+cd repak-rivals
+```
+
+If you already cloned the repository, initialize the submodules from the workspace root.
+
+```console
+git submodule update --init --recursive
+```
+
+Run the Cargo commands below from the workspace root.
 
 ## Requirements
 
 | Requirement | Notes |
 | --- | --- |
-| Rust | install via <https://rustup.rs/> |
-| toolchain | pinned by `rust-toolchain.toml` |
+| Rust | install via <https://rustup.rs/>. `rust-toolchain.toml` selects nightly. |
+| [.NET 8 SDK](https://dotnet.microsoft.com/en-us/download/dotnet/8.0) | the build uses `dotnet publish` to compile the KawaiiPhysics binding, matching the release workflow |
+| Windows build tools | install Visual Studio Build Tools with the Desktop development with C++ workload and a Windows SDK for the MSVC target |
 | Oodle DLL/SO | repo includes expected Oodle runtime files |
-| KawaiiPhysics binding | managed .NET 8 DLL built by `retoc-rivals` build script |
 
 ## Packages
 
 | Package | Command |
 | --- | --- |
 | GUI | `cargo build -p repak-gui --release` |
-| material/Kawaii editor | `cargo build -p remat-rivals --release` |
 | current CLI | `cargo build -p retoc-rivals-cli --release` |
-| old pak CLI | `cargo build -p repak_cli --release` |
 | retoc library | `cargo check -p retoc` |
 
 ## Run From Source
 
 ```console
 cargo run -p repak-gui
-cargo run -p remat-rivals
 cargo run -p retoc-rivals-cli -- --help
 cargo run -p retoc-rivals-cli -- pack --help
 ```
@@ -49,7 +61,6 @@ cargo check -p retoc-rivals-cli
 
 ```console
 cargo build -p repak-gui --release
-cargo build -p remat-rivals --release
 cargo build -p retoc-rivals-cli --release
 ```
 
@@ -87,9 +98,9 @@ user to install .NET separately.
 | Path | Purpose |
 | --- | --- |
 | `repak-gui/` | eframe GUI |
-| `remat-rivals/` | eframe editor for material masks, Kawaii values, curves, and previewing |
 | `retoc-rivals-cli/` | Clap CLI for current workflows |
-| `retoc-rivals/` | IoStore conversion/extraction |
+| `retoc-rivals/` | IoStore conversion/extraction submodule |
+| `UAssetAPI/` | KawaiiPhysics binding source submodule |
 | `repak/` | pak parsing/writing |
-| `repak_cli/` | older pak-only CLI |
+| `repak_cli/` | legacy pak-only CLI source outside the Cargo workspace |
 | `oodle_loader/` | Oodle loader glue |
