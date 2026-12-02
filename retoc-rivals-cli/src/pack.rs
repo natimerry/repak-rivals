@@ -121,8 +121,12 @@ pub fn pack_dir(crypto: PackCrypto, args: PackDirArgs) -> Result<(), String> {
         .map(|path| path.as_path())
         .collect::<Vec<_>>();
 
-    scan.incomplete_iostore
-        .retain(|package| !is_under_any(&package.stem, &raw_roots));
+    scan.incomplete_iostore.retain(|package| {
+        package
+            .stem
+            .parent()
+            .is_none_or(|parent| !is_under_any(parent, &raw_roots))
+    });
     scan.ensure_complete_iostore()?;
 
     let iostore = scan

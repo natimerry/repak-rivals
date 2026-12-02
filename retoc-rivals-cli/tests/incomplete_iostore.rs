@@ -73,6 +73,24 @@ fn pack_dir_reports_each_incomplete_set_before_copying_complete_sets() {
 }
 
 #[test]
+fn pack_dir_reports_an_incomplete_set_beside_a_same_named_raw_folder() {
+    let directory = tempfile::tempdir().unwrap();
+    let input = directory.path().join("input");
+    let raw_mod = input.join("Example");
+    fs::create_dir_all(&raw_mod).unwrap();
+    fs::write(raw_mod.join("mesh.uasset"), b"").unwrap();
+    fs::write(input.join("Example.pak"), b"").unwrap();
+    fs::write(input.join("Example.utoc"), b"").unwrap();
+    let destination = directory.path().join("output");
+
+    let output = run_cli("pack-dir", &input, Some(&destination));
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("missing Example.ucas"), "{stderr}");
+    assert!(!destination.exists());
+}
+
+#[test]
 fn unpack_dir_reports_an_incomplete_set_once_and_extracts_legacy_paks() {
     let directory = tempfile::tempdir().unwrap();
     let input = directory.path();
