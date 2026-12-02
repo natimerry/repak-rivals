@@ -272,6 +272,8 @@ retoc-rivals-cli pack-dir "C:\Users\soham\Desktop\mods\WhitePimpStuff" --output 
 
 `pack-dir` discovers direct raw cooked mod folders, recursive IoStore triples, legacy paks, and `.7z`/`.zip`/`.rar` archives. It logs tree scanning and archive extraction. When IoStore inputs need repacking (`--obfuscate`, non-default `--compression`, `--kawaii-physics`, `--patch-default-hidden-mats`, or `--default-hidden-material-bitmaps`), it batches to-legacy extraction so game containers are opened once for the input set instead of once per archive.
 
+Before writing any packages, `pack-dir` reports missing IoStore companions and names both inputs if they would write to the same location. Rename one input or pack the two inputs separately into different destinations. If the output folder is inside the input folder, `pack-dir` skips that output folder on subsequent runs.
+
 `pack-dir` supports `--kawaii-physics` because it is meant to produce fixed package outputs for every discovered mod. For in-place asset-only patching, unpack one mod to a raw directory first, then use `fix-kawaii-physics <dir>`.
 
 | Option | Default | Meaning |

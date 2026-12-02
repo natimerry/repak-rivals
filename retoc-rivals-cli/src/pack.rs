@@ -7,6 +7,7 @@ use crate::source::{classify_path, scan_directory_packages, IoStorePackage, Pack
 use crate::unpack::unpack_legacy_pak_to_dir;
 use crate::util::{ensure_mod_name_suffix, pak_aes_key, parse_path_hash_seed, retoc_compression};
 use retoc::{action_to_zen, ActionToZen, Config, EngineVersion};
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{BufReader, BufWriter};
 use std::path::{Path, PathBuf};
@@ -14,7 +15,8 @@ use std::sync::Arc;
 use tempfile::TempDir;
 
 struct ExtractedArchive {
-    _temp: TempDir,
+    temp: TempDir,
+    path: PathBuf,
     source: PackageSource,
     source_name: String,
 }
@@ -111,22 +113,34 @@ pub fn pack_dir(crypto: PackCrypto, args: PackDirArgs) -> Result<(), String> {
         "Scanning {} for mods, packages, and archives",
         args.input.display()
     );
-    let (iostore, legacy_paks, archives) = scan_directory_packages(&args.input);
-    let raw_dirs = scan_raw_mod_dirs(&args.input, pack_args.strip);
+    let output_subtree = nested_output_subtree(&args.input, &output_dir);
+    let mut scan = scan_directory_packages(&args.input, output_subtree.as_deref());
+    let raw_dirs = scan_raw_mod_dirs(&args.input, pack_args.strip, output_subtree.as_deref());
     let raw_roots = raw_dirs
         .iter()
         .map(|path| path.as_path())
         .collect::<Vec<_>>();
 
-    let iostore = iostore
+    scan.incomplete_iostore.retain(|package| {
+        package
+            .stem
+            .parent()
+            .is_none_or(|parent| !is_under_any(parent, &raw_roots))
+    });
+    scan.ensure_complete_iostore()?;
+
+    let iostore = scan
+        .iostore
         .into_iter()
         .filter(|package| !is_under_any(&package.utoc, &raw_roots))
         .collect::<Vec<_>>();
-    let legacy_paks = legacy_paks
+    let legacy_paks = scan
+        .legacy_paks
         .into_iter()
         .filter(|pak| !is_under_any(pak, &raw_roots))
         .collect::<Vec<_>>();
-    let archives = archives
+    let archives = scan
+        .archives
         .into_iter()
         .filter(|archive| !is_under_any(archive, &raw_roots))
         .collect::<Vec<_>>();
@@ -150,18 +164,10 @@ pub fn pack_dir(crypto: PackCrypto, args: PackDirArgs) -> Result<(), String> {
         "Found {item_count} packable mods below {}",
         args.input.display()
     );
-    for raw_dir in &raw_dirs {
-        pack_raw_dir(
-            &crypto,
-            &pack_args,
-            raw_dir,
-            &input_stem(raw_dir),
-            &default_output,
-        )?;
-    }
     pack_discovered_items(
         &crypto,
         &pack_args,
+        &raw_dirs,
         iostore,
         legacy_paks,
         archives,
@@ -220,6 +226,7 @@ fn pack_source(
             pack_discovered_items(
                 crypto,
                 args,
+                &[],
                 iostore,
                 legacy_paks,
                 archives,
@@ -246,6 +253,7 @@ fn pack_source(
 fn pack_discovered_items(
     crypto: &PackCrypto,
     args: &PackArgs,
+    raw_dirs: &[PathBuf],
     mut iostore: Vec<IoStorePackage>,
     mut legacy_paks: Vec<PathBuf>,
     archives: Vec<PathBuf>,
@@ -281,6 +289,29 @@ fn pack_discovered_items(
         archive_sources.push(extracted);
     }
 
+    let sources = raw_dirs
+        .iter()
+        .map(|path| (path.as_path(), input_stem(path)))
+        .chain(
+            iostore
+                .iter()
+                .map(|package| (package.utoc.as_path(), package.stem())),
+        )
+        .chain(
+            legacy_paks
+                .iter()
+                .map(|path| (path.as_path(), input_stem(path))),
+        )
+        .chain(
+            archive_raw_dirs
+                .iter()
+                .map(|(path, name)| (path.as_path(), name.clone())),
+        );
+    check_batch_output_paths(args, default_output, sources, &archive_sources)?;
+
+    for raw_dir in raw_dirs {
+        pack_raw_dir(crypto, args, raw_dir, &input_stem(raw_dir), default_output)?;
+    }
     pack_iostore_packages(crypto, args, &iostore, default_output, game_paks_dir)?;
     for pak in &legacy_paks {
         repack_legacy_pak(crypto, args, pak, default_output)?;
@@ -298,10 +329,48 @@ fn extract_archive_source(path: &Path) -> Result<ExtractedArchive, String> {
     let root = archive_payload_root(temp.path());
     let source = classify_path(&root)?;
     Ok(ExtractedArchive {
-        _temp: temp,
+        temp,
+        path: path.to_path_buf(),
         source,
         source_name: input_stem(path),
     })
+}
+
+fn check_batch_output_paths<'a>(
+    args: &PackArgs,
+    default_output: &Path,
+    sources: impl IntoIterator<Item = (&'a Path, String)>,
+    archives: &[ExtractedArchive],
+) -> Result<(), String> {
+    let mut outputs = HashMap::new();
+    for (source, name) in sources {
+        // Every packaging path writes a PAK, either alone or as part of an IoStore set.
+        let output = output_dir_for(args, default_output, &name)
+            .join(format!("{}.pak", output_mod_name(args, &name)));
+        let key = if cfg!(windows) {
+            PathBuf::from(output.to_string_lossy().to_lowercase())
+        } else {
+            output.clone()
+        };
+        if let Some(previous) = outputs.insert(key, source) {
+            return Err(format!(
+                "Output collision at {}: {} and {}. Rename one source or use distinct output folders in separate batches.",
+                output.display(),
+                display_pack_source(previous, archives),
+                display_pack_source(source, archives),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn display_pack_source(path: &Path, archives: &[ExtractedArchive]) -> String {
+    for archive in archives {
+        if let Ok(relative) = path.strip_prefix(archive.temp.path()) {
+            return format!("{} ({})", archive.path.display(), relative.display());
+        }
+    }
+    path.display().to_string()
 }
 
 fn collect_archive_source(
@@ -353,10 +422,7 @@ fn pack_iostore_packages(
 
     if !should_repack_iostore(args) {
         for package in packages {
-            let output_dir = output_dir_for(args, default_output, &package.stem());
-            let output =
-                iostore_ops::copy_iostore_package(package, &output_dir, args.no_mod_suffix)?;
-            println!("Installed IoStore package to {}", output.display());
+            copy_iostore_package(args, package, default_output)?;
         }
         return Ok(());
     }
@@ -404,10 +470,7 @@ fn pack_iostore_package(
         }
     }
     if !should_repack_iostore(args) {
-        let output_dir = output_dir_for(args, default_output, &package.stem());
-        let output = iostore_ops::copy_iostore_package(package, &output_dir, args.no_mod_suffix)?;
-        println!("Installed IoStore package to {}", output.display());
-        return Ok(());
+        return copy_iostore_package(args, package, default_output);
     }
 
     let game_paks_dir = game_paks_dir.ok_or_else(|| {
@@ -434,14 +497,28 @@ fn pack_iostore_package(
     )
 }
 
+fn copy_iostore_package(
+    args: &PackArgs,
+    package: &IoStorePackage,
+    default_output: &Path,
+) -> Result<(), String> {
+    let stem = package.stem();
+    let output_dir = output_dir_for(args, default_output, &stem);
+    let name = output_mod_name(args, &stem);
+    let output = iostore_ops::copy_iostore_package(package, &output_dir, &name)?;
+    println!("Installed IoStore package to {}", output.display());
+    Ok(())
+}
+
 fn repack_iostore_direct(
     crypto: &PackCrypto,
     args: &PackArgs,
     package: &IoStorePackage,
     default_output: &Path,
 ) -> Result<bool, String> {
-    let name = if args.no_mod_suffix { package.stem() } else { ensure_mod_name_suffix(&package.stem()) };
-    let output = output_dir_for(args, default_output, &package.stem()).join(format!("{name}.utoc"));
+    let stem = package.stem();
+    let name = output_mod_name(args, &stem);
+    let output = output_dir_for(args, default_output, &stem).join(format!("{name}.utoc"));
     let result = retoc::repack_iostore(&package.utoc, &output, retoc_compression(args.compression),
         args.obfuscate, Arc::new(retoc_pack_config(crypto.read_key.clone(), crypto.write_key.clone(), crypto.write_guid)));
     let stats = match result {
@@ -698,14 +775,28 @@ fn output_dir_for(args: &PackArgs, default_output: &Path, item_name: &str) -> Pa
     }
 }
 
-fn scan_raw_mod_dirs(root: &Path, include_loose_content: bool) -> Vec<PathBuf> {
+fn nested_output_subtree(input: &Path, output: &Path) -> Option<PathBuf> {
+    let actual_input = input.canonicalize().ok()?;
+    let actual_output = output.canonicalize().ok()?;
+    let relative = actual_output.strip_prefix(actual_input).ok()?;
+    // Treat an existing subdirectory explicitly used for output as a destination
+    // on reruns. The input root itself can still contain the sources.
+    (!relative.as_os_str().is_empty() && actual_output.is_dir()).then(|| input.join(relative))
+}
+
+fn scan_raw_mod_dirs(
+    root: &Path,
+    include_loose_content: bool,
+    excluded_subtree: Option<&Path>,
+) -> Vec<PathBuf> {
     let mut dirs = fs::read_dir(root)
         .map(|entries| {
             entries
                 .filter_map(Result::ok)
                 .map(|entry| entry.path())
                 .filter(|path| {
-                    path.is_dir()
+                    Some(path.as_path()) != excluded_subtree
+                        && path.is_dir()
                         && (has_uasset(path) || (include_loose_content && has_loose_content(path)))
                 })
                 .collect::<Vec<_>>()
