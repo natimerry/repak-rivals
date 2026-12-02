@@ -59,10 +59,10 @@ struct LibraryPalette {
 
 impl LibraryPalette {
     const BONE: Color32 = Color32::from_rgb(253, 242, 230);
+    const RIVAL_RED: Color32 = Color32::from_rgb(222, 88, 79);
 
     fn new(pink: bool) -> Self {
         const INK: Color32 = Color32::from_rgb(16, 16, 16);
-        const RIVAL_RED: Color32 = Color32::from_rgb(222, 88, 79);
         const FOLD_RED: Color32 = Color32::from_rgb(149, 47, 45);
         if pink {
             Self {
@@ -81,7 +81,7 @@ impl LibraryPalette {
                 selected: Color32::from_rgb(41, 38, 35),
                 selected_outline: Color32::from_rgb(191, 180, 168),
                 outline: Color32::from_rgb(66, 66, 63),
-                primary: RIVAL_RED,
+                primary: Self::RIVAL_RED,
                 on_primary: INK,
             }
         }
@@ -1001,19 +1001,24 @@ impl RepakModManager {
     #[instrument(skip(self, ui))]
     fn show_pak_files_in_dir(&mut self, ui: &mut egui::Ui, list_height: f32) {
         let palette = LibraryPalette::new(self.pink_theme);
+        let content_width = (ui.available_width() - ui.spacing().scroll.allocated_width()).max(0.0);
         ScrollArea::vertical()
             .auto_shrink([false, true])
             .max_height(list_height)
             .show(ui, |ui| {
+                ui.set_width(content_width);
                 ui.vertical(|ui| {
+                    ui.add(
+                        TextEdit::singleline(&mut self.mod_files_search_query)
+                            .hint_text("Search mods, paths, tags…")
+                            .margin(egui::Margin::symmetric(4, 2))
+                            .desired_width((ui.available_width() - 8.0).max(0.0)),
+                    );
                     ui.horizontal_wrapped(|ui| {
-                        ui.add(
-                            TextEdit::singleline(&mut self.mod_files_search_query)
-                                .hint_text("Search mods, paths, tags...")
-                                .desired_width(230.0),
-                        );
+                        let filter_width = ((ui.available_width() - 64.0) / 2.0).clamp(72.0, 112.0);
                         egui::ComboBox::from_id_salt("category_filter")
-                            .width(145.0)
+                            .width(filter_width)
+                            .wrap_mode(egui::TextWrapMode::Truncate)
                             .selected_text(filter_label(
                                 "Category",
                                 &self.selected_category_filters,
@@ -1044,7 +1049,8 @@ impl RepakModManager {
                             });
 
                         egui::ComboBox::from_id_salt("tag_filter")
-                            .width(135.0)
+                            .width(filter_width)
+                            .wrap_mode(egui::TextWrapMode::Truncate)
                             .selected_text(filter_label("Tag", &self.selected_tag_filters))
                             .show_ui(ui, |ui| {
                                 if ui
@@ -1119,14 +1125,14 @@ impl RepakModManager {
                         let is_iostore = self.pak_files[i].is_iostore;
                         // Stripped audio paks are plain paks on purpose and load fine.
                         let is_audio = self.pak_files[i].category == "Audio";
-                        let failure_message = if is_iostore && self.pak_files[i].encrypted {
-                            Some(DECRYPTION_REQUIRED_ROW_MESSAGE)
+                        let (status, failure_message) = if is_iostore && self.pak_files[i].encrypted {
+                            ("Encrypted", Some(DECRYPTION_REQUIRED_ROW_MESSAGE))
                         } else if !is_iostore && self.pak_files[i].stripped {
-                            Some(STRIPPED_PAK_ROW_MESSAGE)
+                            ("Stripped PAK", Some(STRIPPED_PAK_ROW_MESSAGE))
                         } else if !is_iostore && !is_audio {
-                            Some(LEGACY_PAK_MESSAGE)
+                            ("Legacy PAK", Some(LEGACY_PAK_MESSAGE))
                         } else {
-                            None
+                            ("", None)
                         };
                         let is_selected = self.current_pak_file_idx == Some(i);
                         let row_fill = if is_selected {
@@ -1147,21 +1153,19 @@ impl RepakModManager {
                             .corner_radius(4)
                             .inner_margin(egui::Margin::symmetric(8, 6))
                             .show(ui, |ui| {
+                                let switch_width = 2.0 * ui.spacing().interact_size.y;
+                                let label_width = (ui.available_width()
+                                    - switch_width
+                                    - ui.spacing().item_spacing.x)
+                                    .max(0.0);
                                 ui.horizontal(|ui| {
-                                    let left_width = (ui.available_width() - 62.0).max(120.0);
                                     ui.vertical(|ui| {
-                                        ui.set_width(left_width);
-                                        let mut name_text = RichText::new(&display_name)
+                                        ui.set_width(label_width);
+                                        let name_text = RichText::new(&display_name)
                                             .strong()
                                             .size(self.default_font_size);
-                                        if failure_message.is_some() {
-                                            name_text = name_text.color(self.theme_accent());
-                                        }
-                                        ui.add(
-                                            Label::new(name_text)
-                                            .truncate()
-                                            .selectable(false),
-                                        );
+                                        ui.add(Label::new(name_text).truncate().selectable(false))
+                                            .on_hover_text(&display_name);
 
                                         ui.add_space(2.0);
                                         ui.horizontal_wrapped(|ui| {
@@ -1183,6 +1187,15 @@ impl RepakModManager {
                                                 category_fill,
                                                 category_stroke,
                                             );
+                                            if failure_message.is_some() {
+                                                self.metadata_chip(
+                                                    ui,
+                                                    status,
+                                                    ui.visuals().text_color(),
+                                                    palette.panel,
+                                                    palette.outline,
+                                                );
+                                            }
                                             for tag in &tag_list {
                                                 let (tag_text, tag_fill, tag_stroke) =
                                                     tag_colors(tag);
@@ -1194,7 +1207,9 @@ impl RepakModManager {
                                                     tag_stroke,
                                                 );
                                             }
-                                            if self.show_char_details{
+                                            if self.show_char_details
+                                                && self.pak_files[i].characteristic != "Character (Unknown)"
+                                            {
                                                 let chars = &self.pak_files[i].characteristic;
                                                 let (tag_text, tag_fill, tag_stroke) =
                                                     tag_colors(&chars);
@@ -1209,17 +1224,14 @@ impl RepakModManager {
                                         });
                                     });
 
-                                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                                    ui.scope(|ui| {
                                         let mut enabled = pak_enabled;
-                                        let knob_fill = if self.pink_theme {
-                                            None
-                                        } else {
-                                            ui.visuals_mut().selection = Selection {
-                                                bg_fill: palette.primary,
-                                                stroke: Stroke::new(1.0_f32, LibraryPalette::BONE),
-                                            };
-                                            Some(LibraryPalette::BONE)
+                                        ui.visuals_mut().selection = Selection {
+                                            bg_fill: LibraryPalette::RIVAL_RED,
+                                            stroke: Stroke::new(1.0_f32, LibraryPalette::BONE),
                                         };
+                                        let knob_fill =
+                                            (!self.pink_theme || enabled).then_some(LibraryPalette::BONE);
                                         let toggler = ios_widget::labeled_toggle_ui(
                                             ui,
                                             &mut enabled,
@@ -1247,14 +1259,20 @@ impl RepakModManager {
                                                 self.pak_files[i].enabled = !enabled;
                                             }
                                         }
-                                    });
-                                });
+                                        toggler.rect
+                                    })
+                                    .inner
+                                })
+                                .inner
                             });
 
                         let row_rect = row.response.rect;
                         let clickable_rect = egui::Rect::from_min_max(
                             row_rect.min,
-                            egui::pos2(row_rect.max.x - 70.0, row_rect.max.y),
+                            egui::pos2(
+                                row.inner.left() - ui.spacing().item_spacing.x,
+                                row_rect.max.y,
+                            ),
                         );
 
                         let hover_text = match failure_message {
@@ -1308,17 +1326,25 @@ impl RepakModManager {
         fill: Color32,
         stroke: Color32,
     ) {
+        // Composite chips include frame padding even when their labels are truncated.
+        if ui.available_size_before_wrap().x < 48.0 {
+            ui.end_row();
+        }
         egui::Frame::NONE
             .fill(fill)
             .stroke(Stroke::new(1.0_f32, stroke))
             .corner_radius(3)
             .inner_margin(egui::Margin::symmetric(5, 2))
             .show(ui, |ui| {
-                ui.label(
-                    RichText::new(text)
-                        .size((self.default_font_size - 5.0).max(10.0))
-                        .color(text_color),
-                );
+                ui.add(
+                    Label::new(
+                        RichText::new(text)
+                            .size((self.default_font_size - 5.0).max(10.0))
+                            .color(text_color),
+                    )
+                    .truncate(),
+                )
+                .on_hover_text(text);
             });
     }
 
@@ -3747,10 +3773,13 @@ impl eframe::App for RepakModManager {
             });
 
         egui::SidePanel::left("left_panel")
-            .default_width(330.0)
-            .width_range(300.0..=420.0)
+            .default_width(320.0)
+            .width_range(300.0..=340.0)
             .frame(library_panel)
             .show(ctx, |ui| {
+                if !self.pink_theme {
+                    ui.visuals_mut().override_text_color = Some(LibraryPalette::BONE);
+                }
                 ui.heading("Installed mods");
                 ui.separator();
                 let list_height = if self.current_pak_file_idx.is_some() {
@@ -3771,6 +3800,9 @@ impl eframe::App for RepakModManager {
         egui::CentralPanel::default()
             .frame(contents_panel)
             .show(ctx, |ui| {
+                if !self.pink_theme {
+                    ui.visuals_mut().override_text_color = Some(LibraryPalette::BONE);
+                }
                 let text_color = ui.visuals().text_color();
                 ui.visuals_mut().selection = Selection {
                     bg_fill: palette.selected,
@@ -4219,7 +4251,81 @@ fn normalized_mod_identity_string(path: &Path) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::touches_outside_characters_prefix;
+    use super::{
+        touches_outside_characters_prefix, LibraryPalette, ModEntry, ModFileSignature,
+        ModTagAssignment, RepakModManager,
+    };
+    use eframe::egui;
+    use std::path::PathBuf;
+
+    #[test]
+    fn mod_library_keeps_the_toggle_inside_the_rail_with_long_metadata() {
+        let path = PathBuf::from(format!("{}.pak", "Long asset name ".repeat(8)));
+        let mut app = RepakModManager {
+            default_font_size: 18.0,
+            show_char_details: true,
+            pak_files: vec![ModEntry {
+                path: path.clone(),
+                enabled: true,
+                is_iostore: false,
+                signature: ModFileSignature {
+                    size: 0,
+                    modified_secs: 0,
+                },
+                category: "Character".to_owned(),
+                characteristic: "Very long character name ".repeat(8),
+                obfuscated: String::new(),
+                encrypted: false,
+                outside_characters: false,
+                stripped: false,
+                metadata_pending: false,
+                file_count: None,
+            }],
+            mod_tags: vec![ModTagAssignment {
+                path,
+                tags: vec!["longtag".repeat(12)],
+            }],
+            ..Default::default()
+        };
+        let ctx = egui::Context::default();
+        let mut sidebar_right = 0.0;
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1_100.0, 650.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                sidebar_right = egui::SidePanel::left("library_test")
+                    .default_width(320.0)
+                    .width_range(300.0..=340.0)
+                    .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(14, 10)))
+                    .show(ctx, |ui| app.show_pak_files_in_dir(ui, 500.0))
+                    .response
+                    .rect
+                    .right();
+            },
+        );
+        assert!(sidebar_right <= 321.0, "library occupied {sidebar_right}px");
+        assert!(
+            output.shapes.iter().any(|shape| {
+                matches!(&shape.shape, egui::Shape::Circle(circle)
+                    if circle.fill == LibraryPalette::BONE
+                        && circle.center.x + circle.radius <= shape.clip_rect.right())
+            }),
+            "enabled toggle thumb should be fully visible"
+        );
+        assert!(
+            output.shapes.iter().any(|shape| {
+                matches!(&shape.shape, egui::Shape::Rect(rect)
+                    if rect.fill == LibraryPalette::RIVAL_RED
+                        && rect.rect.right() <= shape.clip_rect.right())
+            }),
+            "enabled toggle track should be red and fully visible"
+        );
+    }
 
     #[test]
     fn detects_packages_outside_the_characters_prefix() {

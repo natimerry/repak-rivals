@@ -229,7 +229,7 @@ impl FileTable {
                         ui.label("Compressed");
                     });
                     header.col(|ui| {
-                        ui.label("Uncompressed");
+                        ui.label("Size").on_hover_text("Uncompressed size");
                     });
                 }
                 // header.col(|ui| {
