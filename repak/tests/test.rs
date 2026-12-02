@@ -2,6 +2,7 @@
 use byteorder::{ReadBytesExt, WriteBytesExt};
 use paste::paste;
 use repak::{PakBuilder, PakReader, Version, VersionMajor};
+use std::borrow::Cow;
 use std::io::{self, Cursor, Read, Seek, SeekFrom};
 
 /// A reader that tracks how many times bytes in the inner reader been read. Useful to check read coverage.
@@ -101,6 +102,23 @@ const FILES: [(&str, &[u8]); 4] = [
     ("zeros.bin", include_bytes!("pack/root/zeros.bin")),
 ];
 
+fn fixture_files() -> impl Iterator<Item = (&'static str, Cow<'static, [u8]>)> {
+    FILES.into_iter().map(|(path, bytes)| {
+        // Normalize text references in checkouts created before the LF attribute.
+        let contents = if path.ends_with(".txt") {
+            Cow::Owned(
+                std::str::from_utf8(bytes)
+                    .unwrap()
+                    .replace("\r\n", "\n")
+                    .into_bytes(),
+            )
+        } else {
+            Cow::Borrowed(bytes)
+        };
+        (path, contents)
+    })
+}
+
 fn assert_fixture_contents<R: Read + Seek>(pak: &PakReader, reader: &mut R, version: Version) {
     assert_eq!(pak.version(), version);
     assert_eq!(pak.mount_point(), MOUNT_POINT);
@@ -110,9 +128,13 @@ fn assert_fixture_contents<R: Read + Seek>(pak: &PakReader, reader: &mut R, vers
     let expected_paths: Vec<_> = FILES.iter().map(|(path, _)| *path).collect();
     assert_eq!(paths, expected_paths);
 
-    for (path, expected) in FILES {
+    for (path, expected) in fixture_files() {
         let contents = pak.get(path, reader).unwrap();
-        assert_eq!(contents.as_slice(), expected, "Incorrect contents for {path}");
+        assert_eq!(
+            contents.as_slice(),
+            expected.as_ref(),
+            "Incorrect contents for {path}"
+        );
     }
 }
 
@@ -136,7 +158,7 @@ fn test_write(version: Version, bytes: &[u8]) {
         MOUNT_POINT.into(),
         seed,
     );
-    for (path, expected) in FILES {
+    for (path, expected) in fixture_files() {
         writer.write_file(path, false, expected).unwrap();
     }
     let output = writer.write_index().unwrap().into_inner();
@@ -237,7 +259,7 @@ fn rewrites_rivals_v11_encrypted_pak_with_mixed_compression() {
         .compression([repak::Compression::Zlib])
         .writer(Cursor::new(Vec::new()), version, MOUNT_POINT.into(), seed);
 
-    for (path, expected) in FILES {
+    for (path, expected) in fixture_files() {
         writer.write_file(path, path == "zeros.bin", expected).unwrap();
     }
     let bytes = writer.write_index().unwrap().into_inner();
