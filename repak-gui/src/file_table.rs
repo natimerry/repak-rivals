@@ -12,6 +12,19 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use tracing::{info, instrument};
 
+const MIN_PATH_WIDTH: f32 = 144.0;
+const PAK_METADATA_WIDTH: f32 = 96.0;
+const IOSTORE_METADATA_WIDTH: f32 = 112.0;
+
+fn file_path_column_width(table_width: f32, showing_utoc: bool, column_spacing: f32) -> f32 {
+    let reserved_width = if showing_utoc {
+        2.0 * (IOSTORE_METADATA_WIDTH + column_spacing)
+    } else {
+        3.0 * (PAK_METADATA_WIDTH + column_spacing)
+    };
+    (table_width - reserved_width).max(MIN_PATH_WIDTH)
+}
+
 pub struct FileTable {
     striped: bool,
     resizable: bool,
@@ -91,18 +104,33 @@ impl FileTable {
         }
     }
 
-    pub fn table_ui(&mut self, ui: &mut egui::Ui) {
+    pub fn table_ui(&mut self, ui: &mut egui::Ui, package_title: &str) {
+        let table_width = ui.available_width();
+        let search_width = (table_width * 0.38).min(320.0);
+        let title_width = (table_width - search_width - 80.0).max(0.0);
         ui.horizontal(|ui| {
-            ui.label("Search:");
+            ui.allocate_ui_with_layout(
+                egui::vec2(title_width, 0.0),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.set_min_width(title_width);
+                    ui.add(egui::Label::new(RichText::new(package_title).heading()).truncate())
+                        .on_hover_text(package_title);
+                },
+            );
             ui.add(
                 egui::TextEdit::singleline(&mut self.search_query)
-                    .hint_text("Filter by path...")
-                    .desired_width(300.0),
+                    .hint_text("Search package files…")
+                    .desired_width(search_width),
             );
-            if ui.button("Clear").clicked() {
+            if ui
+                .add_enabled(!self.search_query.is_empty(), egui::Button::new("Clear"))
+                .clicked()
+            {
                 self.search_query.clear();
             }
         });
+        ui.separator();
         ui.add_space(8.0);
 
         let search_query = self.search_query.trim().to_lowercase();
@@ -124,22 +152,41 @@ impl FileTable {
             .unwrap_or(self.file_contents.len());
 
         let available_height = ui.available_height();
+        let path_width = file_path_column_width(
+            table_width - ui.spacing().scroll.allocated_width(),
+            self.showing_utoc,
+            ui.spacing().item_spacing.x,
+        );
+        let metadata_width = if self.showing_utoc {
+            IOSTORE_METADATA_WIDTH
+        } else {
+            PAK_METADATA_WIDTH
+        };
+        let metadata_column = || {
+            Column::remainder()
+                .at_least(metadata_width)
+                .clip(true)
+                .resizable(false)
+        };
         let mut table = TableBuilder::new(ui)
             .striped(self.striped)
             .resizable(self.resizable)
             .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
             .column(
-                Column::initial(800.)
-                    .at_least(500.0)
+                Column::initial(path_width)
+                    .at_least(MIN_PATH_WIDTH)
                     .clip(true)
                     .resizable(true)
-                    .at_most(1000.),
-            ) // PATH
-            .column(Column::remainder()) // Offset
-            .column(Column::remainder()) // Compressed Size
-            .column(Column::remainder()) // Uncompressed Size
+                    .at_most(path_width),
+            )
+            .column(metadata_column())
+            .column(metadata_column())
             .min_scrolled_height(0.0)
             .max_scroll_height(available_height);
+
+        if !self.showing_utoc {
+            table = table.column(metadata_column());
+        }
 
         if self.clickable {
             table = table.sense(egui::Sense::click());
@@ -153,11 +200,11 @@ impl FileTable {
 
                 if self.showing_utoc {
                     header.col(|ui| {
-                        ui.label("Bulkdata Chunks");
+                        ui.label("Bulk data").on_hover_text("Bulk data chunks");
                     });
 
                     header.col(|ui| {
-                        ui.label("PackageData Chunks");
+                        ui.label("Package data").on_hover_text("Package data chunks");
                     });
                 } else {
                     header.col(|ui| {
@@ -186,8 +233,10 @@ impl FileTable {
                     let entry = &mut self.file_contents[row_idx];
                     row.set_selected(self.selection == row_idx);
                     row.col(|ui| {
-                        ui.visuals_mut().widgets.hovered = ui.visuals().widgets.inactive;
-                        if ui.label(RichText::new(&entry.file_path).strong()).clicked() {
+                        let path = ui
+                            .add(egui::Label::new(entry.file_path.as_str()).truncate())
+                            .on_hover_text(entry.file_path.as_str());
+                        if path.clicked() {
                             self.selection = row_idx;
                         };
                     })
@@ -221,6 +270,28 @@ impl FileTable {
         if row_response.clicked() {
             self.selection = row_index;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::file_path_column_width;
+
+    #[test]
+    fn narrow_tables_leave_room_for_metadata() {
+        let pak_path = file_path_column_width(720.0, false, 8.0);
+        let utoc_path = file_path_column_width(720.0, true, 8.0);
+
+        assert!(pak_path <= 420.0, "legacy PAK path column is {pak_path}px");
+        assert!(utoc_path <= 500.0, "IoStore path column is {utoc_path}px");
+        assert!(utoc_path > pak_path);
+    }
+
+    #[test]
+    fn wider_tables_offer_more_room_for_long_paths() {
+        assert!(
+            file_path_column_width(1_120.0, false, 8.0) > file_path_column_width(720.0, false, 8.0)
+        );
     }
 }
 #[instrument(skip(ui, entry), fields(file_path = %entry.file_path, is_utoc))]
