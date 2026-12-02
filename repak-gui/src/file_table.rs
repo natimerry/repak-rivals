@@ -157,6 +157,15 @@ impl FileTable {
             self.showing_utoc,
             ui.spacing().item_spacing.x,
         );
+        let path_width_id = ui.id().with("file_table_path_width");
+        let path_width_changed = ui.data_mut(|data| {
+            let previous = data.get_temp::<f32>(path_width_id);
+            if previous != Some(path_width) {
+                data.insert_temp(path_width_id, path_width);
+                return true;
+            }
+            false
+        });
         let metadata_width = if self.showing_utoc {
             IOSTORE_METADATA_WIDTH
         } else {
@@ -190,6 +199,11 @@ impl FileTable {
 
         if self.clickable {
             table = table.sense(egui::Sense::click());
+        }
+
+        // egui remembers a resized column's width. Fit it again when the viewport changes.
+        if path_width_changed {
+            table.reset();
         }
 
         table
@@ -275,7 +289,8 @@ impl FileTable {
 
 #[cfg(test)]
 mod tests {
-    use super::file_path_column_width;
+    use super::{FileTable, file_path_column_width};
+    use eframe::egui;
 
     #[test]
     fn narrow_tables_leave_room_for_metadata() {
@@ -288,9 +303,42 @@ mod tests {
     }
 
     #[test]
-    fn wider_tables_offer_more_room_for_long_paths() {
+    fn file_path_column_recovers_after_narrowing_the_viewport() {
+        let ctx = egui::Context::default();
+        let mut table = FileTable::default();
+        let mut offset_header_position = |width| {
+            let input = || egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(width, 540.0),
+                )),
+                ..Default::default()
+            };
+            let mut paint = |ctx: &egui::Context| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    table.table_ui(ui, "Test package");
+                });
+            };
+            let _ = ctx.run(input(), &mut paint);
+            let output = ctx.run(input(), paint);
+            output
+                .shapes
+                .iter()
+                .find_map(|clipped_shape| match &clipped_shape.shape {
+                    egui::Shape::Text(text) if text.galley.job.text == "Offset" => Some(text.pos.x),
+                    _ => None,
+                })
+                .expect("the Offset header is visible")
+        };
+
+        let wide = offset_header_position(1_120.0);
+        let narrow = offset_header_position(720.0);
+        let widened = offset_header_position(1_120.0);
+
+        assert!(wide - narrow >= 300.0, "path column did not shrink");
         assert!(
-            file_path_column_width(1_120.0, false, 8.0) > file_path_column_width(720.0, false, 8.0)
+            (wide - widened).abs() <= 1.0,
+            "path column did not grow back: {wide}px → {narrow}px → {widened}px"
         );
     }
 }
