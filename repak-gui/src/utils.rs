@@ -282,31 +282,37 @@ pub fn find_rivals_paks_ancestor(path: &Path) -> Option<PathBuf> {
 #[cfg(test)]
 mod paks_path_tests {
     use super::{find_rivals_paks_ancestor, match_exact_paks_suffix};
-    use std::path::{Path, PathBuf};
+    use std::path::PathBuf;
+
+    const INSTALL_ROOT: &str = if cfg!(windows) { r"G:\" } else { "/" };
+
+    fn non_steam_paks_path() -> PathBuf {
+        PathBuf::from_iter([
+            INSTALL_ROOT,
+            "MarvelRivalsjKtnW",
+            "MarvelGame",
+            "Marvel",
+            "Content",
+            "Paks",
+        ])
+    }
 
     #[test]
     fn detects_non_steam_rivals_paks_path() {
-        let path = Path::new(r"G:\MarvelRivalsjKtnW\MarvelGame\Marvel\Content\Paks");
-        assert_eq!(match_exact_paks_suffix(path), Some(PathBuf::from(path)));
+        let paks = non_steam_paks_path();
+        assert_eq!(match_exact_paks_suffix(&paks), Some(paks));
     }
 
     #[test]
     fn rejects_unrelated_paks_directory() {
-        assert_eq!(
-            match_exact_paks_suffix(Path::new(r"G:\AnotherGame\Content\Paks")),
-            None
-        );
+        let path = PathBuf::from_iter([INSTALL_ROOT, "AnotherGame", "Content", "Paks"]);
+        assert_eq!(match_exact_paks_suffix(&path), None);
     }
 
     #[test]
     fn derives_paks_from_non_steam_mod_directory() {
-        let mods = Path::new(r"G:\MarvelRivalsjKtnW\MarvelGame\Marvel\Content\Paks\\~mods");
-        assert_eq!(
-            find_rivals_paks_ancestor(mods),
-            Some(PathBuf::from(
-                r"G:\MarvelRivalsjKtnW\MarvelGame\Marvel\Content\Paks"
-            ))
-        );
+        let paks = non_steam_paks_path();
+        assert_eq!(find_rivals_paks_ancestor(&paks.join("~mods")), Some(paks));
     }
 }
 
