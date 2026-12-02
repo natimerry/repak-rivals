@@ -142,11 +142,19 @@ fn test_write(version: Version, bytes: &[u8]) {
     let output = writer.write_index().unwrap().into_inner();
 
     // Rivals writers place a 35-byte trailer before the UnrealPak footer.
-    let footer_start = output.len() - version.size() as usize;
+    let footer_size = version.size() as usize;
+    let footer_start = output.len() - footer_size;
+    let stock_footer_start = bytes.len() - footer_size;
+    let trailer_start = footer_start - 35;
     assert_eq!(
-        &output[footer_start - 35..footer_start - 31],
+        &output[trailer_start..trailer_start + 4],
         &[6, 0x12, 0x24, 0x20]
     );
+    assert!(
+        output[..trailer_start] == bytes[..stock_footer_start],
+        "{version:?} writer output differs from the stock data and index"
+    );
+    assert_eq!(&output[footer_start..], &bytes[stock_footer_start..]);
 
     let mut reader = Cursor::new(output);
     let pak = PakBuilder::new().reader(&mut reader).unwrap();
@@ -177,10 +185,9 @@ fn rewrite_index(pak: PakReader, bytes: &[u8]) -> Vec<u8> {
         .into_inner();
     let payload_end = data_end(bytes, version);
     assert_eq!(data_end(&output, version), payload_end);
-    assert_eq!(
-        &output[..payload_end],
-        &bytes[..payload_end],
-        "Index rewrite changed stored payloads"
+    assert!(
+        output[..payload_end] == bytes[..payload_end],
+        "Index rewrite changed stored entries"
     );
     output
 }
