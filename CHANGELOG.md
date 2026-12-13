@@ -1,5 +1,19 @@
 # Changelog
 
+## Version 4.2.0
+
+### Repair scanner
+- Scan the installed library, selected IoStore mods, or checked mods in the install dialog without rewriting any files.
+- The scanner preselects mods with recoverable links or verified moved-texture redirects. Slot, tag, and visibility changes alone are flagged for review. Expand `Details` to see what the full experimental pass would change.
+- Choose which candidates to select in the library or enable experimental fixes for during installation. Scanning alone never starts a repair.
+
+### Batch actions
+- Ctrl-click individual mods or Shift-click a range, then use `Run fix…` to scan the selection or apply experimental fixes, KawaiiPhysics conversion, or hidden-material patches. If one mod fails, the batch continues and reports the failure.
+- Use `Set options for checked mods…` in the install dialog to change processing options for multiple mods at once.
+
+### Material recovery
+- Fix Iron Fist's Cobalt Cruiser recolor failing with `Experimental repair would lose import 1`. When a material reference contains only a folder path, Repak can now recover the missing package if exactly one material in that folder matches the original export hash.
+
 ## Version 4.1.1
 
 4.1.0 was tagged but never released because the Windows build failed. This release includes everything planned for it.

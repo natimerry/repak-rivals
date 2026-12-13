@@ -448,6 +448,62 @@ fn render_install_mod_options(ui: &mut egui::Ui, palette: LibraryPalette, mod_en
     }
 }
 
+#[derive(Clone, Copy)]
+enum BulkOption {
+    Repak,
+    KawaiiPhysics,
+    HiddenMaterials,
+    Experimental,
+}
+
+impl BulkOption {
+    const ALL: [BulkOption; 4] = [
+        Self::Repak,
+        Self::KawaiiPhysics,
+        Self::HiddenMaterials,
+        Self::Experimental,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Repak => "To repak",
+            Self::KawaiiPhysics => "Convert KawaiiPhysics",
+            Self::HiddenMaterials => "Patch hidden mats",
+            Self::Experimental => "Try experimental fixes",
+        }
+    }
+
+    fn applies_hint(self) -> &'static str {
+        match self {
+            Self::Repak => "Pak and IoStore mods. Folders are always packed.",
+            Self::KawaiiPhysics | Self::HiddenMaterials => {
+                "Folders, and mods with To repak turned on."
+            }
+            Self::Experimental => {
+                "IoStore mods only. Also turns on To repak and Patch hidden mats."
+            }
+        }
+    }
+
+    /// Mirrors when the option is editable in the per-mod Processing card.
+    fn applies_to(self, mod_entry: &InstallableMod) -> bool {
+        match self {
+            Self::Repak => !mod_entry.is_dir,
+            Self::KawaiiPhysics | Self::HiddenMaterials => mod_entry.is_dir || mod_entry.repak,
+            Self::Experimental => mod_entry.iostore && !mod_entry.is_dir,
+        }
+    }
+
+    fn set(self, mod_entry: &mut InstallableMod, value: bool) {
+        match self {
+            Self::Repak => mod_entry.repak = value,
+            Self::KawaiiPhysics => mod_entry.kawaii_porter = value,
+            Self::HiddenMaterials => mod_entry.default_hidden_material_patch = value,
+            Self::Experimental => mod_entry.set_experimental_fixes(value),
+        }
+    }
+}
+
 fn install_needs_to_legacy_console(mods: &[InstallableMod]) -> bool {
     mods.iter()
         .any(|mods| mods.enabled && mods.iostore && mods.repak)
@@ -579,6 +635,7 @@ enum InstallState {
 #[derive(Debug)]
 pub struct ModInstallRequest {
     pub(crate) mods: Vec<InstallableMod>,
+    repair_scan: crate::repair_scan::ScanDialog,
     mod_directory: PathBuf,
     state: InstallState,
     total_units: usize,
@@ -605,6 +662,7 @@ impl ModInstallRequest {
             mods,
             mod_directory,
             state: InstallState::Ready,
+            repair_scan: Default::default(),
             total_units: 0,
             progress: Arc::new(AtomicI32::new(0)),
             stop_thread: Arc::new(AtomicBool::new(false)),
@@ -767,7 +825,9 @@ impl ModInstallRequest {
                 );
 
                 if ctx.input(|i| i.viewport().close_requested()) {
-                    if self.is_installing() {
+                    if self.repair_scan.cancel_if_running() {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                    } else if self.is_installing() {
                         self.request_stop();
                         ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                     } else {
@@ -790,6 +850,9 @@ impl ModInstallRequest {
                     }
                 };
 
+                if let Some(rows) = self.repair_scan.show(ctx, "Enable experimental fixes only for checked candidates") {
+                    self.apply_scan(&rows);
+                }
                 egui::TopBottomPanel::bottom("install_mod_bottom_panel")
                     .frame(panel_frame(palette.panel, egui::Margin::symmetric(20, 12)))
                     .show(ctx, |ui| {
@@ -830,6 +893,19 @@ impl ModInstallRequest {
                     });
             },
         );
+    }
+
+    pub(crate) fn apply_scan(&mut self, rows: &[crate::repair_scan::Finding]) {
+        let scanned: std::collections::HashMap<_, _> = rows.iter()
+            .map(|row| (&row.path, row.checked))
+            .collect();
+        for entry in self.mods.iter_mut()
+            .filter(|m| m.enabled && BulkOption::Experimental.applies_to(m))
+        {
+            if let Some(&checked) = scanned.get(&entry.mod_path) {
+                entry.set_experimental_fixes(checked);
+            }
+        }
     }
 
     fn enabled_count(&self) -> usize {
@@ -928,6 +1004,45 @@ impl ModInstallRequest {
         });
     }
 
+    /// Turns one Processing option on or off for every checked mod it applies to.
+    fn bulk_options_menu(&mut self, ui: &mut egui::Ui, palette: LibraryPalette) {
+        ui.set_min_width(320.0);
+        ui.label(
+            RichText::new("Applies to checked mods only.")
+                .small()
+                .color(palette.muted),
+        );
+        egui::Grid::new("bulk_install_options")
+            .num_columns(3)
+            .spacing(egui::vec2(10.0, 6.0))
+            .show(ui, |ui| {
+                for option in BulkOption::ALL {
+                    let count = self
+                        .mods
+                        .iter()
+                        .filter(|mod_entry| mod_entry.enabled && option.applies_to(mod_entry))
+                        .count();
+                    ui.label(option.label())
+                        .on_hover_text(option.applies_hint());
+                    for (text, value) in [("On", true), ("Off", false)] {
+                        if ui
+                            .add_enabled(count > 0, egui::Button::new(format!("{text} ({count})")))
+                            .clicked()
+                        {
+                            for mod_entry in self
+                                .mods
+                                .iter_mut()
+                                .filter(|mod_entry| mod_entry.enabled && option.applies_to(mod_entry))
+                            {
+                                option.set(mod_entry, value);
+                            }
+                        }
+                    }
+                    ui.end_row();
+                }
+            });
+    }
+
     fn mod_list_ui(&mut self, ui: &mut egui::Ui, palette: LibraryPalette) {
         ui.label(RichText::new("Install mods").size(body_size(ui) + 13.0).strong());
         ui.horizontal(|ui| {
@@ -951,6 +1066,28 @@ impl ModInstallRequest {
                     }
                 }
             });
+        });
+        ui.add_enabled_ui(self.enabled_count() > 0, |ui| {
+            if ui.add_enabled(self.mods.iter().any(|m| m.enabled && BulkOption::Experimental.applies_to(m)),
+                egui::Button::new("Scan checked mods for fixes"))
+                .on_hover_text("Review experimental repair candidates before installing. Only checked IoStore mods are scanned.")
+                .clicked() {
+                let paths = self.mods.iter().filter(|m| m.enabled && BulkOption::Experimental.applies_to(m))
+                    .map(|m| m.mod_path.clone()).collect();
+                if !self.kawaii_physics_usmap.as_ref().is_some_and(|p| p.is_file()) {
+                    if let Ok(Some(mapping)) = crate::utils::latest_depot_usmap_path(None) {
+                        self.kawaii_physics_usmap = Some(mapping);
+                    }
+                }
+                self.repair_scan.start(paths, self.chunkdir.clone(), self.kawaii_physics_usmap.clone());
+            }
+            let button = egui::Button::new("Set options for checked mods…")
+                .fill(Color32::TRANSPARENT)
+                .stroke(Stroke::new(1.0_f32, palette.outline))
+                .corner_radius(4);
+            egui::menu::menu_custom_button(ui, button, |ui| self.bulk_options_menu(ui, palette))
+                .response
+            .on_disabled_hover_text("Check at least one mod first.");
         });
         ui.add_space(12.0);
 
@@ -1435,7 +1572,8 @@ pub fn map_dropped_file_to_mods(dropped_files: &[egui::DroppedFile]) -> Vec<Inst
 #[cfg(test)]
 mod tests {
     use super::{
-        egui, install_results_ui, is_unsupported_companion_entry, InstallOutcome, InstallResult,
+        egui, install_results_ui, is_unsupported_companion_entry, BulkOption, InstallOutcome,
+        InstallResult,
         InstallableMod, KawaiiPhysicsAdvancedOptions, LibraryPalette, ModInstallRequest,
     };
     use std::path::PathBuf;
@@ -1483,6 +1621,33 @@ mod tests {
                 "Missing results text: {expected}"
             );
         }
+    }
+
+    #[test]
+    fn bulk_options_only_change_checked_mods_they_apply_to() {
+        let iostore = InstallableMod {
+            iostore: true,
+            ..Default::default()
+        };
+        let folder = InstallableMod {
+            is_dir: true,
+            ..Default::default()
+        };
+        let unchecked = InstallableMod {
+            iostore: true,
+            enabled: false,
+            ..Default::default()
+        };
+        let mut mods = [iostore, folder, unchecked];
+        for mod_entry in mods
+            .iter_mut()
+            .filter(|mod_entry| mod_entry.enabled && BulkOption::Experimental.applies_to(mod_entry))
+        {
+            BulkOption::Experimental.set(mod_entry, true);
+        }
+        assert!(mods[0].experimental_fixes && mods[0].repak, "turns on its prerequisites");
+        assert!(!mods[1].experimental_fixes, "folders can't use experimental fixes");
+        assert!(!mods[2].experimental_fixes, "unchecked mods are left alone");
     }
 
     #[test]

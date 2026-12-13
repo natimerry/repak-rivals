@@ -85,6 +85,25 @@ after extraction.
 | `Default` | use the built-in mask preset `0x0FFF0000,0x0FFF0000,0x0EFB0000` |
 | `Custom` | show a mask text box and `Creator` button; accepts decimal or `0x` hex masks separated by comma, semicolon, or pipe |
 
+### Scan for experimental fixes
+
+Scanning reads IoStore mods without installing or repacking them. It requires the game's
+Paks folder and a `.usmap` file.
+
+- **Installed mods:** Use `Scan library for fixes` to include all IoStore mods, even disabled
+  ones. For a subset, Ctrl-click individual mods or Shift-click a range, then choose
+  `Run fix…` → `Scan selected`. Right-click one mod to scan it individually.
+- **Install mods:** Use `Scan checked mods for fixes` after choosing files or dropping an
+  archive. Applying the results sets the experimental option for the checked candidates
+  and clears it for the other scanned mods. The install list stays checked as before.
+
+Candidates have a recoverable link or a verified moved-texture redirect. Expand **Details**
+to review other changes, such as slot names, tags, visibility, or unresolved imports.
+Those differences alone do not select a mod. Failed scans are listed separately.
+
+Uncheck any candidates you want to skip. `Select in library` changes the selection only;
+choose `Try experimental fixes` to run the full repair, including the listed mesh changes.
+
 ### Try experimental fixes
 
 This per-mod action requires the game Paks and a mapping file. It compares each `SK_*` mesh
@@ -95,6 +114,7 @@ ids removed (`MI_1052001_Head` matches `MI_1052303_Head`), then by MaterialTag t
 | Fix | When |
 | --- | --- |
 | Mod-local materials and textures | a broken import has a unique match among the mod's own exports, based on surviving paths and slot or parameter names |
+| Folder-only material imports | the recorded folder has a unique matching material with the original public export hash |
 | Missing materials | a placeholder import has a matching base-game slot; use that slot's material |
 | `DefaultHiddenMaterials` | the array is missing or the wrong length; it is written with one entry per mod slot, using the vanilla flags |
 | MaterialTag slot tags | a matched slot has no tags but the vanilla slot does |

@@ -128,7 +128,7 @@ fn build_to_legacy_filter(utoc_path: PathBuf, config: Arc<retoc::Config>) -> Vec
         .unwrap_or_default()
 }
 
-fn to_legacy_config() -> Result<Arc<retoc::Config>, repak::Error> {
+pub(crate) fn to_legacy_config() -> Result<Arc<retoc::Config>, repak::Error> {
     let mut config = retoc::Config {
         container_header_version_override: None,
         ..Default::default()
@@ -155,7 +155,7 @@ fn should_open_fast_game_container(path: &Path) -> bool {
 }
 
 
-pub(super) fn collect_fast_to_legacy_inputs(
+pub(crate) fn collect_fast_to_legacy_inputs(
     mod_utocs: impl IntoIterator<Item = PathBuf>,
     game_paks_dir: &Path,
 ) -> Result<Vec<PathBuf>, repak::Error> {

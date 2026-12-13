@@ -9,6 +9,7 @@ mod install_terminal;
 mod launch_game;
 mod main_ui;
 mod pak_names;
+mod repair_scan;
 mod updater;
 mod utils;
 

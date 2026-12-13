@@ -161,6 +161,13 @@ pub struct RepakModManager {
     conflict_index: ConflictIndex,
     #[serde(skip)]
     only_conflicting_filter: bool,
+    /// Identities of the mods picked with Ctrl/Shift-click, for batch fixes.
+    #[serde(skip)]
+    selected_mods: std::collections::BTreeSet<String>,
+    #[serde(skip)]
+    repair_scan: crate::repair_scan::ScanDialog,
+    #[serde(skip)]
+    selection_anchor: Option<usize>,
     #[serde(skip)]
     file_drop_viewport_open: bool,
     #[serde(skip)]
@@ -188,7 +195,7 @@ pub struct RepakModManager {
     #[serde(skip)]
     fix_kawaii_progress: Arc<AtomicI32>,
     #[serde(skip)]
-    fix_kawaii_worker: Option<thread::JoinHandle<Result<(), String>>>,
+    fix_kawaii_worker: Option<thread::JoinHandle<Vec<(String, Result<(), String>)>>>,
     #[serde(skip)]
     show_fix_kawaii_terminal: bool,
     #[serde(skip)]
@@ -402,6 +409,39 @@ struct SelectedPakDetails {
 enum SelectedPakDetailsState {
     Loaded(SelectedPakDetails),
     Failed { path: PathBuf, error: String },
+}
+
+/// In-place repairs that can run on one or many installed IoStore mods.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ModFix {
+    KawaiiPhysics,
+    HiddenMaterials,
+    Experimental,
+}
+
+impl ModFix {
+    const ALL: [ModFix; 3] = [Self::Experimental, Self::KawaiiPhysics, Self::HiddenMaterials];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::KawaiiPhysics => "Fix KawaiiPhysics",
+            Self::HiddenMaterials => "Patch Hidden Materials",
+            Self::Experimental => "Try experimental fixes",
+        }
+    }
+
+    fn description(self) -> &'static str {
+        match self {
+            Self::KawaiiPhysics => "Port the mod's KawaiiPhysics setup to the current game version.",
+            Self::HiddenMaterials => {
+                "Patch the default hidden materials using the mode chosen under Hidden mats."
+            }
+            Self::Experimental => {
+                "Run Auto and try to repair mesh slots, broken material links and moved \
+                 textures. Updates the mod in place and respects Make backups."
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -1250,6 +1290,155 @@ impl RepakModManager {
         });
     }
 
+    fn scan_mods(&mut self, paths: Vec<PathBuf>) {
+        self.update_kawaii_usmap_if_needed(!self.kawaii_physics_usmap.as_ref().is_some_and(|p| p.is_file()));
+        let requested: std::collections::HashSet<_> = paths.into_iter().collect();
+        let paths = self.pak_files.iter()
+            .filter(|entry| entry.is_iostore && requested.contains(&entry.path))
+            .map(|entry| entry.path.clone())
+            .collect();
+        self.repair_scan.start(
+            paths,
+            self.game_chunk_path.clone(),
+            self.kawaii_physics_usmap.clone(),
+        );
+    }
+
+    fn select_scan_candidates(&mut self, rows: &[crate::repair_scan::Finding]) {
+        self.selected_mods = rows.iter()
+            .filter(|row| row.checked)
+            .map(|row| normalized_mod_identity_string(&row.path))
+            .collect();
+        self.selection_anchor = self.pak_files.iter().position(|entry| {
+            self.selected_mods.contains(&normalized_mod_identity_string(&entry.path))
+        });
+        if let Some(index) = self.selection_anchor {
+            self.select_mod(index);
+        }
+    }
+
+    fn selected_mod_paths(&self) -> Vec<PathBuf> {
+        self.pak_files
+            .iter()
+            .filter(|entry| {
+                self.selected_mods
+                    .contains(&normalized_mod_identity_string(&entry.path))
+            })
+            .map(|entry| entry.path.clone())
+            .collect()
+    }
+
+    fn click_mod_row(&mut self, idx: usize, visible_order: &[usize], modifiers: egui::Modifiers) {
+        let identities = self
+            .pak_files
+            .iter()
+            .map(|entry| normalized_mod_identity_string(&entry.path))
+            .collect::<Vec<_>>();
+        let focus = apply_row_click(
+            &mut self.selected_mods,
+            &mut self.selection_anchor,
+            &identities,
+            idx,
+            visible_order,
+            modifiers,
+        );
+        if focus {
+            self.select_mod(idx);
+        }
+    }
+
+    fn show_batch_bar(&mut self, ui: &mut egui::Ui, palette: LibraryPalette, paths: Vec<PathBuf>) {
+        if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
+            self.selected_mods.clear();
+            return;
+        }
+        egui::Frame::NONE
+            .fill(palette.selected)
+            .stroke(Stroke::new(1.0_f32, palette.selected_outline))
+            .corner_radius(4)
+            .inner_margin(egui::Margin::symmetric(10, 6))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("{} selected", paths.len())).strong());
+                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .add(Button::new(RichText::new("Clear").color(palette.muted)).frame(false))
+                            .on_hover_text("Clear the selection (Esc)")
+                            .clicked()
+                        {
+                            self.selected_mods.clear();
+                        }
+                        ui.spacing_mut().button_padding = egui::vec2(10.0, 3.0);
+                        let run_fix = Button::new("Run fix…")
+                            .fill(Color32::TRANSPARENT)
+                            .stroke(Stroke::new(1.0_f32, palette.selected_outline))
+                            .corner_radius(4);
+                        egui::menu::menu_custom_button(ui, run_fix, |ui| {
+                            self.show_batch_fix_menu(ui, paths)
+                        });
+                    });
+                });
+            });
+    }
+
+    fn show_batch_fix_menu(&mut self, ui: &mut egui::Ui, paths: Vec<PathBuf>) {
+        let iostore = paths
+            .iter()
+            .filter(|path| {
+                self.pak_files
+                    .iter()
+                    .any(|entry| entry.is_iostore && same_mod_identity(&entry.path, path))
+            })
+            .count();
+        let skipped = paths.len() - iostore;
+        ui.label(
+            RichText::new(if skipped > 0 {
+                format!("{iostore} IoStore mods ({skipped} other mods are skipped)")
+            } else {
+                format!("{iostore} IoStore mods")
+            })
+            .small(),
+        );
+        let running = self.fix_running();
+        let has_paks = self.game_chunk_path.is_some();
+        if ui.add_enabled(iostore > 0 && !running && has_paks,
+            Button::new(format!("Scan selected ({iostore})"))).clicked() {
+            ui.close_menu();
+            self.scan_mods(paths.clone());
+        }
+        for fix in ModFix::ALL {
+            let response = ui
+                .add_enabled(
+                    iostore > 0 && has_paks && !running,
+                    Button::new(format!("{} ({iostore})", fix.label())),
+                )
+                .on_hover_text(format!(
+                    "{}\nRuns on each mod in turn. If one fails the rest still run, and you get a summary at the end.",
+                    fix.description()
+                ));
+            let response = if !has_paks {
+                response.on_disabled_hover_text(
+                    "These fixes need the game's Paks folder. Point the mod folder at \
+                     <game>\\MarvelGame\\Marvel\\Content\\Paks\\~mods.",
+                )
+            } else if running {
+                response.on_disabled_hover_text("Another fix is still running.")
+            } else {
+                response
+            };
+            if response.clicked() {
+                ui.close_menu();
+                self.start_mod_fixes(fix, paths.clone());
+            }
+        }
+        ui.separator();
+        if ui.button("Clear selection").clicked() {
+            ui.close_menu();
+            self.selected_mods.clear();
+        }
+    }
+
     fn has_library_filters(&self) -> bool {
         !self.mod_files_search_query.is_empty()
             || !self.selected_category_filters.is_empty()
@@ -1359,6 +1548,12 @@ impl RepakModManager {
             ui.label(RichText::new(format!("{} shown", visible.len())).small().color(palette.muted));
         }
         ui.add_space(10.0);
+        let selected_paths = self.selected_mod_paths();
+        if selected_paths.len() > 1 {
+            self.show_batch_bar(ui, palette, selected_paths);
+            ui.add_space(8.0);
+        }
+        let visible_order = visible.iter().map(|(i, ..)| *i).collect::<Vec<_>>();
 
         let content_width = (ui.available_width() - ui.spacing().scroll.allocated_width()).max(0.0);
         let wins_color = conflict_win_color(!self.pink_theme);
@@ -1407,7 +1602,10 @@ impl RepakModManager {
                             );
                             (mods, loses, headline, detail)
                         });
-                    let is_selected = self.current_pak_file_idx == Some(i);
+                    let identity = normalized_mod_identity_string(&pak_path);
+                    let in_batch = self.selected_mods.len() > 1 && self.selected_mods.contains(&identity);
+                    let is_focused = self.current_pak_file_idx == Some(i);
+                    let is_selected = is_focused || in_batch;
                     let row_fill = if is_selected {
                         palette.selected
                     } else {
@@ -1554,7 +1752,7 @@ impl RepakModManager {
                         });
 
                     let row_rect = row.response.rect;
-                    if is_selected {
+                    if is_focused {
                         let corner = row_rect.left_top();
                         ui.painter().add(egui::Shape::convex_polygon(
                             vec![
@@ -1576,7 +1774,10 @@ impl RepakModManager {
 
                     let hover_text = match failure_message {
                         Some(message) => format!("{message}\n\n{}", raw_path),
-                        None => format!("View files and details\n{}", raw_path),
+                        None => format!(
+                            "View files and details\nCtrl+click or Shift+click to select several mods.\n{}",
+                            raw_path
+                        ),
                     };
                     // The row's hit area covers its chips, so it shows the conflict card itself
                     // while the pointer is over the conflict chip.
@@ -1618,11 +1819,17 @@ impl RepakModManager {
                     }
 
                     if row_response.clicked() && !toggler_clicked {
-                        self.select_mod(i);
+                        let modifiers = ui.input(|input| input.modifiers);
+                        self.click_mod_row(i, &visible_order, modifiers);
                     }
 
                     row_response.context_menu(|ui| {
-                        self.show_mod_context_menu(ui, i, &pak_path, is_iostore);
+                        if in_batch {
+                            let paths = self.selected_mod_paths();
+                            self.show_batch_fix_menu(ui, paths);
+                        } else {
+                            self.show_mod_context_menu(ui, i, &pak_path, is_iostore);
+                        }
                     });
                     ui.add_space(4.0);
                 }
@@ -1797,157 +2004,32 @@ impl RepakModManager {
                 render_kawaii_advanced_options(ui, &mut self.kawaii_advanced_options);
             });
 
-            let kawaii_advanced_options = self.kawaii_advanced_options.clone();
-            let build_installed_iostore_mod = |kawaii_porter, default_hidden_material_patch| {
-                let mod_name = pak_path
-                    .file_stem()
-                    .and_then(|stem| stem.to_str())
-                    .unwrap_or("fixed_mod")
-                    .to_string();
-                InstallableMod {
-                    mod_name,
-                    mod_type: "".to_string(),
-                    repak: false,
-                    kawaii_porter,
-                    kawaii_options: kawaii_advanced_options.clone(),
-                    default_hidden_material_patch,
-                    experimental_fixes: false,
-                    repair_inputs: None,
-                    is_dir: false,
-                    reader: None,
-                    mod_path: pak_path.to_path_buf(),
-                    mount_point: "../../../".to_string(),
-                    path_hash_seed: "00000000".to_string(),
-                    compression: repak::Compression::Oodle,
-                    total_files: 1,
-                    iostore: true,
-                    is_archived: false,
-                    enabled: true,
-                    obfuscated: false,
-                    encrypted: false,
-                    strip_audio: false,
-                    strip_blockers: Vec::new(),
-                    extracted_archive_dir: None,
-                }
-            };
-
+            let fix_paths = vec![pak_path.to_path_buf()];
+            if ui.add_enabled(!fix_kawaii_running, Button::new("Scan for experimental fixes")).clicked() {
+                ui.close_menu();
+                self.scan_mods(fix_paths.clone());
+            }
             if ui
                 .add_enabled(!fix_kawaii_running, Button::new("Fix KawaiiPhysics"))
                 .clicked()
             {
-                let Some(game_chunk_path) = self.game_chunk_path.clone() else {
-                    warn!("Cannot fix KawaiiPhysics without a detected game chunk path");
-                    return;
-                };
-                self.update_kawaii_usmap_if_needed(true);
-                let Some(kawaii_physics_usmap) = self.kawaii_physics_usmap.clone() else {
-                    rfd::MessageDialog::new()
-                        .set_buttons(MessageButtons::Ok)
-                        .set_title("Missing mapping file")
-                        .set_description("Select a KawaiiPhysics unversioned mapping file before fixing KawaiiPhysics.")
-                        .show();
-                    return;
-                };
-                let installable_mod = build_installed_iostore_mod(true, false);
-
-                crate::install_terminal::clear_terminal();
-                self.show_fix_kawaii_terminal = true;
-                self.fix_kawaii_progress = Arc::new(AtomicI32::new(0));
-                #[cfg(windows)]
-                if crate::has_attached_console() {
-                    crate::redirect_stdio();
-                }
-
-                let game_path = self.game_path.clone();
-                let progress = self.fix_kawaii_progress.clone();
-                let backup = self.make_backups;
-                info!(mod_name = %installable_mod.mod_name, "Starting KawaiiPhysics fix worker with egui terminal progress");
-                self.fix_kawaii_worker = Some(thread::spawn(move || {
-                    let result = fix_installed_iostore_kawaii_physics(
-                        &installable_mod,
-                        &game_path,
-                        progress.clone(),
-                        &Some(game_chunk_path),
-                        &Some(kawaii_physics_usmap),
-                        backup,
-                    )
-                    .map_err(|e| e.to_string());
-                    progress.store(-255, Ordering::SeqCst);
-                    result
-                }));
+                ui.close_menu();
+                self.start_mod_fixes(ModFix::KawaiiPhysics, fix_paths.clone());
             }
-            let patch_hidden = ui
+            if ui
                 .add_enabled(!fix_kawaii_running, Button::new("Patch Hidden Materials"))
-                .clicked();
-            let experimental = ui
+                .clicked()
+            {
+                ui.close_menu();
+                self.start_mod_fixes(ModFix::HiddenMaterials, fix_paths.clone());
+            }
+            if ui
                 .add_enabled(!fix_kawaii_running, Button::new("Try experimental fixes"))
-                .on_hover_text(
-                    "Run Auto and try to repair mesh slots, broken material links and moved \
-                     textures. Updates this mod in place and respects Make backups.",
-                )
-                .clicked();
-            if patch_hidden || experimental {
-                let mode = if experimental {
-                    DefaultHiddenMaterialMode::Auto
-                } else {
-                    self.default_hidden_material_mode
-                };
-                let default_hidden_material_bitmaps = match parse_default_hidden_material_bitmaps(
-                    mode,
-                    &self.default_hidden_material_bitmap_input,
-                ) {
-                    Ok(bitmaps) => bitmaps,
-                    Err(error) => {
-                        rfd::MessageDialog::new()
-                            .set_buttons(MessageButtons::Ok)
-                            .set_title("Invalid bitmap")
-                            .set_description(error)
-                            .show();
-                        return;
-                    }
-                };
-                let Some(game_chunk_path) = self.game_chunk_path.clone() else {
-                    warn!("Cannot patch hidden materials without a detected game chunk path");
-                    return;
-                };
-                self.update_kawaii_usmap_if_needed(true);
-                let Some(kawaii_physics_usmap) = self.kawaii_physics_usmap.clone() else {
-                    rfd::MessageDialog::new()
-                        .set_buttons(MessageButtons::Ok)
-                        .set_title("Missing mapping file")
-                        .set_description("Select a KawaiiPhysics unversioned mapping file before patching hidden materials.")
-                        .show();
-                    return;
-                };
-                let mut installable_mod = build_installed_iostore_mod(false, true);
-                installable_mod.experimental_fixes = experimental;
-
-                crate::install_terminal::clear_terminal();
-                self.show_fix_kawaii_terminal = true;
-                self.fix_kawaii_progress = Arc::new(AtomicI32::new(0));
-                #[cfg(windows)]
-                if crate::has_attached_console() {
-                    crate::redirect_stdio();
-                }
-
-                let game_path = self.game_path.clone();
-                let progress = self.fix_kawaii_progress.clone();
-                info!(mod_name = %installable_mod.mod_name, "Starting hidden materials patch worker with egui terminal progress");
-                let backup = self.make_backups;
-                self.fix_kawaii_worker = Some(thread::spawn(move || {
-                    let result = patch_installed_iostore_default_hidden_materials(
-                        &installable_mod,
-                        &game_path,
-                        progress.clone(),
-                        &Some(game_chunk_path),
-                        &Some(kawaii_physics_usmap),
-                        default_hidden_material_bitmaps.as_deref(),
-                        backup,
-                    )
-                    .map_err(|e| e.to_string());
-                    progress.store(-255, Ordering::SeqCst);
-                    result
-                }));
+                .on_hover_text(ModFix::Experimental.description())
+                .clicked()
+            {
+                ui.close_menu();
+                self.start_mod_fixes(ModFix::Experimental, fix_paths);
             }
         } else if is_iostore {
             // These tools read the game's own paks. Say why they're missing instead of
@@ -2603,13 +2685,43 @@ let create_button = Button::new(RichText::new("Create").color(Color32::WHITE))
         };
 
         match worker.join() {
-            Ok(Ok(())) => {
-                info!("Finished patching installed IoStore mod");
-                self.collect_pak_files();
-            }
-            Ok(Err(error)) => {
-                show_mod_patch_error(&error);
-                error!(error = %error, "Failed to patch installed IoStore mod");
+            Ok(results) => {
+                let failures = results
+                    .iter()
+                    .filter_map(|(name, result)| result.as_ref().err().map(|e| (name, e)))
+                    .collect::<Vec<_>>();
+                for (name, error) in &failures {
+                    error!(mod_name = %name, error = %error, "Failed to patch installed IoStore mod");
+                }
+                let fixed = results.len() - failures.len();
+                info!(fixed, failed = failures.len(), "Finished patching installed IoStore mods");
+                if fixed > 0 {
+                    self.collect_pak_files();
+                }
+                match (results.len(), failures.as_slice()) {
+                    // One mod: keep the detailed single-mod error dialog.
+                    (1, [(_, error)]) => show_mod_patch_error(error),
+                    (1, _) | (0, _) => {}
+                    (total, failures) => {
+                        let mut description = format!("Fixed {fixed} of {total} mods.");
+                        if !failures.is_empty() {
+                            description.push_str("\n\nFailed:");
+                            for (name, error) in failures {
+                                description.push_str(&format!("\n• {name}: {error}"));
+                            }
+                        }
+                        rfd::MessageDialog::new()
+                            .set_buttons(MessageButtons::Ok)
+                            .set_level(if failures.is_empty() {
+                                rfd::MessageLevel::Info
+                            } else {
+                                rfd::MessageLevel::Warning
+                            })
+                            .set_title("Batch fix finished")
+                            .set_description(description)
+                            .show();
+                    }
+                }
             }
             Err(_) => {
                 show_mod_patch_error("Mod patch worker panicked");
@@ -2618,6 +2730,153 @@ let create_button = Button::new(RichText::new("Create").color(Color32::WHITE))
         }
         self.fix_kawaii_progress.store(-255, Ordering::SeqCst);
         ctx.request_repaint();
+    }
+
+    fn fix_running(&self) -> bool {
+        self.fix_kawaii_worker
+            .as_ref()
+            .is_some_and(|worker| !worker.is_finished())
+    }
+
+    /// Runs `fix` on each IoStore mod in `paths`, one after another. A failure is recorded
+    /// and the batch continues; results are reported when the worker finishes.
+    fn start_mod_fixes(&mut self, fix: ModFix, paths: Vec<PathBuf>) {
+        if self.fix_running() {
+            return;
+        }
+        let paths = paths
+            .into_iter()
+            .filter(|path| {
+                self.pak_files
+                    .iter()
+                    .any(|entry| entry.is_iostore && same_mod_identity(&entry.path, path))
+            })
+            .collect::<Vec<_>>();
+        if paths.is_empty() {
+            return;
+        }
+        let Some(game_chunk_path) = self.game_chunk_path.clone() else {
+            warn!(?fix, "Cannot fix mods without a detected game chunk path");
+            return;
+        };
+        let bitmaps = match fix {
+            ModFix::KawaiiPhysics => None,
+            ModFix::HiddenMaterials | ModFix::Experimental => {
+                let mode = if fix == ModFix::Experimental {
+                    DefaultHiddenMaterialMode::Auto
+                } else {
+                    self.default_hidden_material_mode
+                };
+                match parse_default_hidden_material_bitmaps(
+                    mode,
+                    &self.default_hidden_material_bitmap_input,
+                ) {
+                    Ok(bitmaps) => bitmaps,
+                    Err(error) => {
+                        rfd::MessageDialog::new()
+                            .set_buttons(MessageButtons::Ok)
+                            .set_title("Invalid bitmap")
+                            .set_description(error)
+                            .show();
+                        return;
+                    }
+                }
+            }
+        };
+        self.update_kawaii_usmap_if_needed(true);
+        let Some(kawaii_physics_usmap) = self.kawaii_physics_usmap.clone() else {
+            rfd::MessageDialog::new()
+                .set_buttons(MessageButtons::Ok)
+                .set_title("Missing mapping file")
+                .set_description(format!(
+                    "Select a KawaiiPhysics unversioned mapping file before running {}.",
+                    fix.label()
+                ))
+                .show();
+            return;
+        };
+        let mods = paths
+            .iter()
+            .map(|path| self.fix_target_mod(path, fix))
+            .collect::<Vec<_>>();
+
+        crate::install_terminal::clear_terminal();
+        self.show_fix_kawaii_terminal = true;
+        self.fix_kawaii_progress = Arc::new(AtomicI32::new(0));
+        #[cfg(windows)]
+        if crate::has_attached_console() {
+            crate::redirect_stdio();
+        }
+
+        let game_path = self.game_path.clone();
+        let progress = self.fix_kawaii_progress.clone();
+        let backup = self.make_backups;
+        info!(?fix, mods = mods.len(), "Starting mod fix worker");
+        self.fix_kawaii_worker = Some(thread::spawn(move || {
+            let chunk = Some(game_chunk_path);
+            let usmap = Some(kawaii_physics_usmap);
+            let results = mods
+                .iter()
+                .map(|installable_mod| {
+                    let result = match fix {
+                        ModFix::KawaiiPhysics => fix_installed_iostore_kawaii_physics(
+                            installable_mod,
+                            &game_path,
+                            progress.clone(),
+                            &chunk,
+                            &usmap,
+                            backup,
+                        ),
+                        ModFix::HiddenMaterials | ModFix::Experimental => {
+                            patch_installed_iostore_default_hidden_materials(
+                                installable_mod,
+                                &game_path,
+                                progress.clone(),
+                                &chunk,
+                                &usmap,
+                                bitmaps.as_deref(),
+                                backup,
+                            )
+                        }
+                    };
+                    (installable_mod.mod_name.clone(), result.map_err(|e| e.to_string()))
+                })
+                .collect();
+            progress.store(-255, Ordering::SeqCst);
+            results
+        }));
+    }
+
+    fn fix_target_mod(&self, pak_path: &Path, fix: ModFix) -> InstallableMod {
+        InstallableMod {
+            mod_name: pak_path
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .unwrap_or("fixed_mod")
+                .to_string(),
+            mod_type: "".to_string(),
+            repak: false,
+            kawaii_porter: fix == ModFix::KawaiiPhysics,
+            kawaii_options: self.kawaii_advanced_options.clone(),
+            default_hidden_material_patch: fix != ModFix::KawaiiPhysics,
+            experimental_fixes: fix == ModFix::Experimental,
+            repair_inputs: None,
+            is_dir: false,
+            reader: None,
+            mod_path: pak_path.to_path_buf(),
+            mount_point: "../../../".to_string(),
+            path_hash_seed: "00000000".to_string(),
+            compression: repak::Compression::Oodle,
+            total_files: 1,
+            iostore: true,
+            is_archived: false,
+            enabled: true,
+            obfuscated: false,
+            encrypted: false,
+            strip_audio: false,
+            strip_blockers: Vec::new(),
+            extracted_archive_dir: None,
+        }
     }
 
     fn installed_iostore_mod(&self, path: &Path) -> Option<InstallableMod> {
@@ -4199,6 +4458,9 @@ impl eframe::App for RepakModManager {
         self.process_update_messages(ctx);
         self.show_update_window(ctx);
         self.process_fix_kawaii_worker(ctx);
+        if let Some(rows) = self.repair_scan.show(ctx, "Select in library") {
+            self.select_scan_candidates(&rows);
+        }
         self.process_encryption_worker(ctx);
         self.process_unstrip_worker(ctx);
         self.process_kawaii_runtime_messages(ctx);
@@ -4298,6 +4560,14 @@ impl eframe::App for RepakModManager {
                         .strong(),
                 );
                 self.show_mod_counts(ui);
+                if ui.add_enabled(!self.fix_running() && self.game_chunk_path.is_some()
+                    && self.pak_files.iter().any(|entry| entry.is_iostore),
+                    Button::new("Scan library for fixes"))
+                    .on_hover_text("Scan all installed IoStore mods, including disabled mods. For a subset, use Run fix… → Scan selected.")
+                    .on_disabled_hover_text("Requires installed IoStore mods and the game's Paks folder.")
+                    .clicked() {
+                    self.scan_mods(self.pak_files.iter().map(|entry| entry.path.clone()).collect());
+                }
                 ui.add_space(10.0);
                 let list_height = ui.available_height();
                 self.show_pak_files_in_dir(ui, list_height);
@@ -4491,6 +4761,46 @@ fn files_for_metadata(pak_path: &Path, is_iostore: bool) -> Result<(Vec<String>,
     let pak =
         crate::pak_names::open_pak(pak_path).map_err(|e| format!("Failed to read mod: {e}"))?;
     Ok((pak.files(), !pak.has_full_directory_index()))
+}
+
+/// Updates the multi-selection for a click on row `clicked` (an index into `identities`).
+/// Ctrl toggles one mod, Shift selects the visible range from the anchor, and a plain
+/// click selects just that mod. Returns whether the clicked mod should get focus.
+fn apply_row_click(
+    selected: &mut std::collections::BTreeSet<String>,
+    anchor: &mut Option<usize>,
+    identities: &[String],
+    clicked: usize,
+    visible_order: &[usize],
+    modifiers: egui::Modifiers,
+) -> bool {
+    let position = |idx| visible_order.iter().position(|visible| *visible == idx);
+    if modifiers.shift {
+        if let Some((from, to)) = anchor.and_then(position).zip(position(clicked)) {
+            let (start, end) = (from.min(to), from.max(to));
+            if !modifiers.command {
+                selected.clear();
+            }
+            selected.extend(
+                visible_order[start..=end]
+                    .iter()
+                    .map(|idx| identities[*idx].clone()),
+            );
+            return true;
+        }
+    }
+    let identity = identities[clicked].clone();
+    *anchor = Some(clicked);
+    if modifiers.command {
+        if selected.remove(&identity) {
+            return false;
+        }
+        selected.insert(identity);
+        return true;
+    }
+    selected.clear();
+    selected.insert(identity);
+    true
 }
 
 /// Renames every mod not already in the wanted state. Returns the (old, new) paths that
@@ -4947,6 +5257,98 @@ mod tests {
             }),
             "enabled toggle track should be red and fully visible"
         );
+    }
+
+    #[test]
+    fn row_clicks_select_single_toggled_and_ranged_mods() {
+        use eframe::egui::Modifiers;
+        let ids = ["a", "b", "c", "d"].map(String::from).to_vec();
+        // Row "c" (index 2) is filtered out of the visible list.
+        let visible = [0, 1, 3];
+        let mut selected = std::collections::BTreeSet::new();
+        let mut anchor = None;
+        let names = |selected: &std::collections::BTreeSet<String>| {
+            selected.iter().cloned().collect::<Vec<_>>().join(",")
+        };
+
+        assert!(super::apply_row_click(&mut selected, &mut anchor, &ids, 0, &visible, Modifiers::NONE));
+        assert_eq!(names(&selected), "a");
+        super::apply_row_click(&mut selected, &mut anchor, &ids, 3, &visible, Modifiers::SHIFT);
+        assert_eq!(names(&selected), "a,b,d", "range skips hidden rows");
+        super::apply_row_click(&mut selected, &mut anchor, &ids, 1, &visible, Modifiers::COMMAND);
+        assert_eq!(names(&selected), "a,d");
+        assert!(!super::apply_row_click(&mut selected, &mut anchor, &ids, 3, &visible, Modifiers::COMMAND));
+        assert_eq!(names(&selected), "a");
+        super::apply_row_click(&mut selected, &mut anchor, &ids, 1, &visible, Modifiers::NONE);
+        assert_eq!(names(&selected), "b");
+    }
+
+    #[test]
+    #[ignore = "requires RETOC_SCAN_DIR, RETOC_BENCH_GAME, RETOC_BENCH_USMAP and new RETOC_SCAN_OUT"]
+    fn scan_selected_iostore_workflow() {
+        use super::*;
+        use crate::utoc_utils::read_utoc_package_names;
+        let env = |name: &str| PathBuf::from(std::env::var_os(name).expect(name));
+        let output = env("RETOC_SCAN_OUT");
+        fs::create_dir(&output).unwrap();
+        let mut app = RepakModManager {
+            game_path: env("RETOC_SCAN_DIR"),
+            game_chunk_path: Some(env("RETOC_BENCH_GAME")),
+            kawaii_physics_usmap: Some(env("RETOC_BENCH_USMAP")),
+            ..Default::default()
+        };
+        app.collect_pak_files();
+        let visible: Vec<_> = (0..app.pak_files.len()).filter(|&i| app.pak_files[i].is_iostore).collect();
+        assert!(visible.len() > 1);
+        app.click_mod_row(visible[0], &visible, egui::Modifiers::NONE);
+        app.click_mod_row(*visible.last().unwrap(), &visible, egui::Modifiers::SHIFT);
+        let paths = app.selected_mod_paths();
+        assert_eq!(paths.len(), visible.len());
+        let rows = crate::repair_scan::scan(paths.clone(), app.game_chunk_path.clone(),
+            app.kawaii_physics_usmap.clone(), &Default::default(), &Default::default()).unwrap();
+        fs::write(output.join("scan.json"), serde_json::to_vec_pretty(&rows).unwrap()).unwrap();
+        assert_eq!(rows.len(), paths.len());
+        app.select_scan_candidates(&rows);
+        let selected = app.selected_mod_paths();
+        let mut queue = ModInstallRequest::new(map_paths_to_mods(&paths), output.clone(),
+            &app.game_chunk_path, &app.kawaii_physics_usmap);
+        queue.apply_scan(&rows);
+        assert_eq!(queue.mods.len(), paths.len());
+        for item in &queue.mods {
+            assert_eq!(item.experimental_fixes, selected.contains(&item.mod_path));
+            if item.experimental_fixes {
+                assert!(item.repak && item.default_hidden_material_patch);
+            }
+        }
+        println!("Scanned {} mods, selected {}", rows.len(), selected.len());
+        if std::env::var_os("RETOC_SCAN_REBUILD").is_none() { return; }
+        let mut failures = vec![];
+        for path in selected {
+            let mut item = app.fix_target_mod(&path, ModFix::Experimental);
+            let original = read_utoc_package_names(&path.with_extension("utoc")).unwrap();
+            let dir = output.join(&item.mod_name);
+            fs::create_dir(&dir).unwrap();
+            for ext in ["pak", "utoc", "ucas"] {
+                let src = path.with_extension(ext);
+                fs::copy(&src, dir.join(src.file_name().unwrap())).unwrap();
+            }
+            item.mod_path = dir.join(path.file_name().unwrap());
+            if let Err(e) = patch_installed_iostore_default_hidden_materials(
+                &item, &dir, Default::default(), &app.game_chunk_path,
+                &app.kawaii_physics_usmap, None, true,
+            ) {
+                failures.push(format!("{}: {e}", item.mod_name));
+                continue;
+            }
+            let rebuilt = read_utoc_package_names(&item.mod_path.with_extension("utoc")).unwrap();
+            assert!(original.iter().all(|name| rebuilt.contains(name)));
+            for ext in ["pak", "utoc", "ucas"] {
+                let backup = dir.join(format!("{}.{ext}.rebak", item.mod_name));
+                assert_eq!(fs::read(backup).unwrap(), fs::read(path.with_extension(ext)).unwrap());
+            }
+            println!("Verified {}: {} -> {} packages", item.mod_name, original.len(), rebuilt.len());
+        }
+        assert!(failures.is_empty(), "{failures:?}");
     }
 
     #[test]
