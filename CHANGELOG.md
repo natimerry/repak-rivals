@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## Version 4.0.0
 
 ### Mod library and installation
 - Show total, enabled, and disabled mod counts above the list. Searching or filtering also shows how many mods match.
@@ -9,7 +9,7 @@
 - Check for missing IoStore companion files before copying an install.
 
 ### Experimental repairs
-- Enable `Try experimental fixes` for an individual IoStore mod during installation, or right-click an installed mod to repair it in place using `Auto`. The right-click action respects `Make backups`.
+- `Try experimental fixes` is off by default. Enable it under an IoStore mod's `Options` during installation, or right-click an installed mod to repair it in place using `Auto`. The right-click action respects `Make backups`.
 - Compare mesh materials, hidden flags, slot names, and tags with the installed game. Recover identifiable links to the mod's own materials and textures, and redirect moved textures using [Mods No Worky](https://github.com/0xSaturno/mods-no-worky) data.
 - Check the rebuilt mod before replacing files. Stop if a package is lost or a new import points to `/Engine/UnknownPackage`. Existing broken links can remain if their targets are ambiguous.
 - Fix mesh corruption when a tagged slot is followed by a null or local material, and a crash when reading invalid MaterialTag name numbers.
