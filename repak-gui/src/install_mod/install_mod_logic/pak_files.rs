@@ -190,7 +190,9 @@ pub fn unstrip_installed_pak(path: &Path, make_backup: bool) -> Result<(), repak
 }
 
 pub fn extract_pak_to_dir(pak: &InstallableMod, install_dir: PathBuf) -> Result<(), repak::Error> {
-    let pak_reader = pak.clone().reader.clone().unwrap();
+    let pak_reader = pak.reader.as_ref().ok_or_else(|| {
+        repak::Error::Other(format!("Could not read pak {}", pak.mod_path.display()))
+    })?;
 
     let mount_point = PathBuf::from(pak_reader.mount_point());
     let prefix = Path::new("../../../");
@@ -225,7 +227,12 @@ pub fn extract_pak_to_dir(pak: &InstallableMod, install_dir: PathBuf) -> Result<
                 ));
             }
 
-            let out_dir = out_path.parent().expect("will be a file").to_path_buf();
+            let out_dir = out_path
+                .parent()
+                .ok_or_else(|| {
+                    repak::Error::Other(format!("Invalid extraction path {}", out_path.display()))
+                })?
+                .to_path_buf();
 
             Ok(Some(UnpakEntry {
                 entry_path: entry.to_string(),
@@ -236,20 +243,37 @@ pub fn extract_pak_to_dir(pak: &InstallableMod, install_dir: PathBuf) -> Result<
         .filter_map(|x| x.transpose())
         .collect::<Result<Vec<_>, _>>()?;
 
-    entries.par_iter().for_each(|entry| {
+    entries.par_iter().try_for_each(|entry| {
         log::debug!("Unpacking: {}", entry.entry_path);
-        fs::create_dir_all(&entry.out_dir).unwrap();
-        let mut reader = BufReader::new(File::open(&pak.mod_path).unwrap());
+        fs::create_dir_all(&entry.out_dir).map_err(|error| {
+            repak::Error::Other(format!(
+                "Could not create {}: {error}",
+                entry.out_dir.display()
+            ))
+        })?;
+        let mut reader = BufReader::new(File::open(&pak.mod_path).map_err(|error| {
+            repak::Error::Other(format!(
+                "Could not open {}: {error}",
+                pak.mod_path.display()
+            ))
+        })?);
         let buffer = pak_reader
             .get(&entry.entry_path, &mut reader)
-            .expect("Failed to read entry");
+            .map_err(|error| {
+                repak::Error::Other(format!(
+                    "Could not read pak entry {}: {error}",
+                    entry.entry_path
+                ))
+            })?;
         File::create(&entry.out_path)
-            .unwrap()
-            .write_all(&buffer)
-            .unwrap();
-        // log::info!("Unpacked: {:?}", entry.out_path);
-    });
-    Ok(())
+            .and_then(|mut output| output.write_all(&buffer))
+            .map_err(|error| {
+                repak::Error::Other(format!(
+                    "Could not write {}: {error}",
+                    entry.out_path.display()
+                ))
+            })
+    })
 }
 
 pub fn create_repak_from_pak(
@@ -290,7 +314,19 @@ pub fn repak_dir(
     let base_progress = installed_mods_ptr.load(Ordering::SeqCst);
     let mut pak_name = ensure_mod_name_suffix(&pak.mod_name);
     pak_name.push_str(".pak");
-    let output_file = File::create(mod_dir.join(pak_name))?;
+    let path_hash_seed = pak.path_hash_seed.parse().map_err(|error| {
+        repak::Error::Other(format!(
+            "Invalid path hash seed '{}': {error}",
+            pak.path_hash_seed
+        ))
+    })?;
+    let output_path = mod_dir.join(pak_name);
+    let output_file = File::create(&output_path).map_err(|error| {
+        repak::Error::Other(format!(
+            "Could not create {}: {error}",
+            output_path.display()
+        ))
+    })?;
 
     let mut paths = vec![];
     collect_files(&mut paths, &to_pak_dir)?;
@@ -335,25 +371,30 @@ pub fn repak_dir(
         BufWriter::new(output_file),
         Version::V11,
         pak.mount_point.clone(),
-        Some(pak.path_hash_seed.parse().unwrap()),
+        Some(path_hash_seed),
     );
     let entry_builder = pak_writer.entry_builder();
 
     let partial_entry = paths
         .par_iter()
         .map(|p| {
-            let rel = &p
-                .strip_prefix(to_pak_dir.clone())
-                .expect("file not in input directory")
-                .to_slash()
-                .expect("failed to convert to slash path");
-
-            let entry = entry_builder
-                .build_entry(!strip, std::fs::read(p).expect("WTF"), rel)
-                .expect("Failed to build entry");
-            (rel.to_string(), entry)
+            let rel = p
+                .strip_prefix(&to_pak_dir)
+                .ok()
+                .and_then(|path| path.to_slash())
+                .ok_or_else(|| {
+                    repak::Error::Other(format!(
+                        "Could not use {} as a pak entry path",
+                        p.display()
+                    ))
+                })?;
+            let contents = std::fs::read(p).map_err(|error| {
+                repak::Error::Other(format!("Could not read {}: {error}", p.display()))
+            })?;
+            let entry = entry_builder.build_entry(!strip, contents, &rel)?;
+            Ok((rel.into_owned(), entry))
         })
-        .collect::<Vec<_>>();
+        .collect::<Result<Vec<_>, repak::Error>>()?;
 
     for (path, entry) in partial_entry {
         debug!("Writing: {}", path);

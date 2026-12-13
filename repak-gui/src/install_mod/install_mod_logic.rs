@@ -102,19 +102,22 @@ fn copy_fixed_iostore_files(
         ),
     ];
 
-    // Validate the complete replacement before touching the installed mod. A naming mismatch
-    // must fail the operation instead of reporting success after copying zero or partial files.
+    copy_iostore_files(files)
+}
+
+fn copy_iostore_files(files: [(PathBuf, PathBuf); 3]) -> std::io::Result<()> {
+    // Validate the complete source set before touching the destination.
     for (source, _) in &files {
         if !source.is_file() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::NotFound,
-                format!("Missing rebuilt IoStore file: {}", source.display()),
+                format!("Missing IoStore file {}", source.display()),
             ));
         }
     }
 
     for (source, target) in files {
-        std::fs::copy(source, target)?;
+        copy_install_file(&source, &target)?;
     }
 
     Ok(())
@@ -360,6 +363,20 @@ pub fn encrypt_installed_iostore_mod(
     Ok(())
 }
 
+#[derive(Debug)]
+pub(crate) struct InstallResult {
+    pub(crate) mod_name: String,
+    pub(crate) outcome: InstallOutcome,
+}
+
+#[derive(Debug)]
+pub(crate) enum InstallOutcome {
+    Installed,
+    Failed(String),
+    Skipped,
+    Cancelled,
+}
+
 #[instrument(
     skip_all,
     fields(
@@ -369,171 +386,240 @@ pub fn encrypt_installed_iostore_mod(
         mod_directory_exists = mod_directory.exists()
     )
 )]
-pub fn install_mods_in_viewport(
+pub(crate) fn install_mods_in_viewport(
     mods: &mut [InstallableMod],
     mod_directory: &Path,
     installed_mods_ptr: Arc<AtomicI32>,
     stop_thread: &AtomicBool,
     chunkdir: &Option<PathBuf>,
     kawaii_physics_usmap: &Option<PathBuf>,
-) {
+) -> Vec<InstallResult> {
     info!("Installing queued mods");
-    for installable_mod in mods.iter_mut() {
-        if !installable_mod.enabled {
-            info!(mod_name = %installable_mod.mod_name, "Skipping disabled mod");
-            continue;
-        }
-
-        if stop_thread.load(Ordering::SeqCst) {
-            warn!(mod_name = %installable_mod.mod_name, "Stopping install worker");
-            break;
-        }
-
-        let normalized_mod_name = ensure_mod_name_suffix(&installable_mod.mod_name);
-        installable_mod.mod_name = normalized_mod_name.clone();
-
-        if installable_mod.iostore {
-            if installable_mod.repak {
-                let source_mods_dir = installable_mod
-                    .mod_path
-                    .parent()
-                    .unwrap_or_else(|| Path::new(""));
-                info!(mod_name = %installable_mod.mod_name, "Repacking IoStore mod via fast extraction");
-                if let Err(e) = repack_iostore_via_fast_extract(
+    let results = mods
+        .iter_mut()
+        .map(|installable_mod| {
+            let mod_name = installable_mod.mod_name.clone();
+            let outcome = if !installable_mod.enabled {
+                info!(%mod_name, "Skipping disabled mod");
+                InstallOutcome::Skipped
+            } else if stop_thread.load(Ordering::SeqCst) {
+                info!(%mod_name, "Skipping mod because installation was cancelled");
+                InstallOutcome::Cancelled
+            } else {
+                match install_mod(
                     installable_mod,
                     mod_directory,
-                    source_mods_dir,
-                    installed_mods_ptr.clone(),
+                    &installed_mods_ptr,
                     chunkdir,
                     kawaii_physics_usmap,
-                    installable_mod.kawaii_porter,
-                    installable_mod.default_hidden_material_patch,
-                    None,
                 ) {
-                    show_kawaii_error_dialog_if_relevant(&e.to_string());
-                    error!(mod_name = %installable_mod.mod_name, error = %e, "Failed to repack IoStore mod");
+                    Ok(()) => InstallOutcome::Installed,
+                    Err(message) => {
+                        if installable_mod.repak || installable_mod.is_dir {
+                            show_kawaii_error_dialog_if_relevant(&message);
+                        }
+                        error!(%mod_name, error = %message, "Install failed");
+                        InstallOutcome::Failed(message)
+                    }
                 }
-                continue;
-            }
+            };
+            InstallResult { mod_name, outcome }
+        })
+        .collect();
+    info!("Install worker finished");
+    results
+}
 
-            info!(mod_name = %installable_mod.mod_name, is_iostore = true, "Copying iostore mod");
-            // copy the iostore files
-            let pak_path = installable_mod.mod_path.with_extension("pak");
-            let utoc_path = installable_mod.mod_path.with_extension("utoc");
-            let ucas_path = installable_mod.mod_path.with_extension("ucas");
+fn install_mod(
+    installable_mod: &mut InstallableMod,
+    mod_directory: &Path,
+    installed_mods_ptr: &Arc<AtomicI32>,
+    chunkdir: &Option<PathBuf>,
+    kawaii_physics_usmap: &Option<PathBuf>,
+) -> Result<(), String> {
+    installable_mod.mod_name = ensure_mod_name_suffix(&installable_mod.mod_name);
 
-            let files_to_copy = vec![
-                (pak_path, format!("{normalized_mod_name}.pak")),
-                (utoc_path, format!("{normalized_mod_name}.utoc")),
-                (ucas_path, format!("{normalized_mod_name}.ucas")),
-            ];
+    if installable_mod.iostore && installable_mod.repak {
+        let source_mods_dir = installable_mod
+            .mod_path
+            .parent()
+            .unwrap_or_else(|| Path::new(""));
+        info!(mod_name = %installable_mod.mod_name, "Repacking IoStore mod via fast extraction");
+        return repack_iostore_via_fast_extract(
+            installable_mod,
+            mod_directory,
+            source_mods_dir,
+            installed_mods_ptr.clone(),
+            chunkdir,
+            kawaii_physics_usmap,
+            installable_mod.kawaii_porter,
+            installable_mod.default_hidden_material_patch,
+            None,
+        )
+        .map_err(|error| format!("Could not repack IoStore mod: {error}"));
+    }
 
-            for (file, target_name) in files_to_copy {
-                if let Err(e) = std::fs::copy(&file, mod_directory.join(target_name)) {
-                    error!(
-                        file_name = %file.file_name().and_then(|name| name.to_str()).unwrap_or("<unknown>"),
-                        error = ?e,
-                        "Unable to copy file"
-                    );
-                }
-            }
-            let installed_pak = mod_directory.join(format!("{normalized_mod_name}.pak"));
-            match rewrite_unsupported_companion_pak(&installed_pak) {
-                Ok(true) => {
-                    info!(mod_name = %installable_mod.mod_name, "Rewrote installed companion pak without unsupported entries")
-                }
-                Ok(false) => {}
-                Err(e) => {
-                    error!(mod_name = %installable_mod.mod_name, error = %e, "Failed to rewrite installed companion pak")
-                }
-            }
-            installed_mods_ptr.fetch_add(
-                installable_mod.total_files.max(1).min(i32::MAX as usize) as i32,
-                Ordering::SeqCst,
-            );
-            continue;
+    let normalized_mod_name = &installable_mod.mod_name;
+    if installable_mod.iostore {
+        info!(mod_name = %normalized_mod_name, "Copying IoStore mod");
+        let files = ["pak", "utoc", "ucas"].map(|extension| {
+            let source = installable_mod.mod_path.with_extension(extension);
+            let target = mod_directory.join(format!("{normalized_mod_name}.{extension}"));
+            (source, target)
+        });
+        copy_iostore_files(files).map_err(|error| error.to_string())?;
+
+        let installed_pak = mod_directory.join(format!("{normalized_mod_name}.pak"));
+        let rewritten = rewrite_unsupported_companion_pak(&installed_pak)
+            .map_err(|error| format!("Could not rewrite {}: {error}", installed_pak.display()))?;
+        if rewritten {
+            info!(mod_name = %normalized_mod_name, "Rewrote installed companion pak without unsupported entries");
         }
-
+    } else {
         let unnamed_entries = installable_mod
             .reader
             .as_ref()
             .map_or(0, |reader| reader.unresolved_path_hashes().len());
         if installable_mod.repak && unnamed_entries > 0 {
-            // Repacking extracts entries by name, which would silently drop the unnamed ones.
-            // The pak already loads in-game, so install it untouched instead.
-            warn!(mod_name = %installable_mod.mod_name, unnamed_entries, "Pak has entries that could not be named; installing it as-is");
+            // Repacking extracts entries by name and would drop the unnamed entries.
+            warn!(mod_name = %normalized_mod_name, unnamed_entries, "Pak has entries that could not be named; copying it as-is");
             installable_mod.repak = false;
         }
 
         if installable_mod.repak {
-            info!(mod_name = %installable_mod.mod_name, is_repak = true, "Repacking mod");
-            if let Err(e) = create_repak_from_pak(
+            info!(mod_name = %normalized_mod_name, "Repacking mod");
+            return create_repak_from_pak(
                 installable_mod,
-                PathBuf::from(mod_directory),
+                mod_directory.to_path_buf(),
                 installed_mods_ptr.clone(),
                 kawaii_physics_usmap,
                 installable_mod.kawaii_porter,
                 installable_mod.default_hidden_material_patch,
                 None,
-            ) {
-                show_kawaii_error_dialog_if_relevant(&e.to_string());
-                error!(mod_name = %installable_mod.mod_name, error = %e, "Failed to create repak from pak");
-            }
-            continue;
-        }
-
-        // This shit shouldnt even be possible why do I still have this in the codebase???
-        if !installable_mod.repak && !installable_mod.is_dir {
-            // just move files to the correct location
-            info!(
-                mod_name = %installable_mod.mod_name,
-                source_is_dir = installable_mod.mod_path.is_dir(),
-                "Copying pak mod directly"
-            );
-            std::fs::copy(
-                &installable_mod.mod_path,
-                mod_directory.join(format!("{normalized_mod_name}.pak")),
             )
-            .unwrap();
-            installed_mods_ptr.fetch_add(
-                installable_mod.total_files.max(1).min(i32::MAX as usize) as i32,
-                Ordering::SeqCst,
-            );
-            continue;
+            .map_err(|error| format!("Could not repack mod: {error}"));
         }
 
         if installable_mod.is_dir {
-            let res = convert_directory_to_iostore(
+            return convert_directory_to_iostore(
                 installable_mod,
-                PathBuf::from(&mod_directory),
-                PathBuf::from(&installable_mod.mod_path),
+                mod_directory.to_path_buf(),
+                installable_mod.mod_path.clone(),
                 installed_mods_ptr.clone(),
                 kawaii_physics_usmap.clone(),
                 installable_mod.kawaii_porter,
                 installable_mod.default_hidden_material_patch,
                 None,
-            );
-            if let Err(e) = res {
-                show_kawaii_error_dialog_if_relevant(&e.to_string());
-                error!(
-                    mod_name = %installable_mod.mod_name,
-                    source_is_dir = installable_mod.mod_path.is_dir(),
-                    error = %e,
-                    "Failed to convert directory"
-                );
-            } else {
-                info!(mod_name = %installable_mod.mod_name, "Installed directory mod");
-            }
+            )
+            .map_err(|error| format!("Could not convert directory: {error}"));
         }
+
+        info!(mod_name = %normalized_mod_name, "Copying pak mod directly");
+        let target = mod_directory.join(format!("{normalized_mod_name}.pak"));
+        copy_install_file(&installable_mod.mod_path, &target).map_err(|error| error.to_string())?;
     }
-    // set i32 to -255 magic value to indicate mod installation is done
-    AtomicI32::store(&installed_mods_ptr, -255, Ordering::SeqCst);
-    info!("Install worker finished");
+
+    installed_mods_ptr.fetch_add(
+        installable_mod.total_files.max(1).min(i32::MAX as usize) as i32,
+        Ordering::SeqCst,
+    );
+    Ok(())
+}
+
+fn copy_install_file(source: &Path, target: &Path) -> std::io::Result<()> {
+    std::fs::copy(source, target).map_err(|error| {
+        std::io::Error::new(
+            error.kind(),
+            format!(
+                "Could not copy {} to {}: {error}",
+                source.display(),
+                target.display()
+            ),
+        )
+    })?;
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::{backup_existing_mod_files, copy_fixed_iostore_files, ensure_mod_name_suffix};
+
+    #[test]
+    fn mixed_install_batch_continues_after_a_copy_failure() {
+        use super::*;
+
+        let input = tempfile::tempdir().unwrap();
+        let output = tempfile::tempdir().unwrap();
+        let mut mods = ["First mod", "Missing mod", "Last mod"].map(|name| InstallableMod {
+            mod_name: name.to_string(),
+            mod_path: input.path().join(format!("{name}.pak")),
+            ..Default::default()
+        });
+        std::fs::write(&mods[0].mod_path, b"first pak").unwrap();
+        std::fs::write(&mods[2].mod_path, b"last pak").unwrap();
+
+        let results = install_mods_in_viewport(
+            &mut mods,
+            output.path(),
+            Arc::new(AtomicI32::new(0)),
+            &AtomicBool::new(false),
+            &None,
+            &None,
+        );
+
+        assert_eq!(results.len(), 3);
+        assert_eq!(results[0].mod_name, "First mod");
+        assert!(matches!(results[0].outcome, InstallOutcome::Installed));
+        assert_eq!(results[1].mod_name, "Missing mod");
+        assert!(matches!(
+            &results[1].outcome,
+            InstallOutcome::Failed(message) if message.contains("Missing mod.pak")
+        ));
+        assert_eq!(results[2].mod_name, "Last mod");
+        assert!(matches!(results[2].outcome, InstallOutcome::Installed));
+
+        assert_eq!(
+            std::fs::read(output.path().join("First mod_9999999_P.pak")).unwrap(),
+            b"first pak"
+        );
+        assert!(!output.path().join("Missing mod_9999999_P.pak").exists());
+        assert_eq!(
+            std::fs::read(output.path().join("Last mod_9999999_P.pak")).unwrap(),
+            b"last pak"
+        );
+    }
+
+    #[test]
+    fn incomplete_iostore_install_reports_the_missing_companion_before_copying() {
+        use super::*;
+
+        let input = tempfile::tempdir().unwrap();
+        let output = tempfile::tempdir().unwrap();
+        let pak = input.path().join("Example.pak");
+        std::fs::write(&pak, b"pak").unwrap();
+        std::fs::write(pak.with_extension("utoc"), b"utoc").unwrap();
+        let mut mods = [InstallableMod {
+            mod_name: "Example".into(),
+            mod_path: pak,
+            iostore: true,
+            ..Default::default()
+        }];
+
+        let results = install_mods_in_viewport(
+            &mut mods,
+            output.path(),
+            Arc::new(AtomicI32::new(0)),
+            &AtomicBool::new(false),
+            &None,
+            &None,
+        );
+
+        assert!(matches!(
+            &results[0].outcome,
+            InstallOutcome::Failed(message) if message.contains("Example.ucas")
+        ));
+        assert_eq!(output.path().read_dir().unwrap().count(), 0);
+    }
 
     /// Real GUI pipeline and logging, writing only to temporary output directories.
     #[test]

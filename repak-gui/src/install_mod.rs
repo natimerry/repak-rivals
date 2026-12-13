@@ -8,8 +8,7 @@ use crate::ICON;
 use eframe::egui;
 use eframe::egui::{Align, Checkbox, ComboBox, Context, Label, TextEdit};
 use egui_extras::{Column, TableBuilder};
-use egui_flex::{item, Flex, FlexAlign};
-use install_mod_logic::install_mods_in_viewport;
+use install_mod_logic::{install_mods_in_viewport, InstallOutcome, InstallResult};
 use repak::utils::AesKey;
 use repak::Compression::Oodle;
 use repak::{Compression, PakReader};
@@ -20,6 +19,7 @@ use std::sync::atomic::Ordering::SeqCst;
 use std::sync::atomic::{AtomicBool, AtomicI32};
 use std::sync::{Arc, LazyLock};
 use std::thread;
+use std::time::Duration;
 use tempfile::{tempdir, TempDir};
 use tracing::{debug, error, info, instrument, warn};
 use walkdir::WalkDir;
@@ -467,16 +467,22 @@ pub(crate) fn install_progress_units(mods: &InstallableMod) -> usize {
 }
 
 #[derive(Debug)]
+enum InstallState {
+    Ready,
+    Running(thread::JoinHandle<Vec<InstallResult>>),
+    Finished(Result<Vec<InstallResult>, ()>),
+}
+
+#[derive(Debug)]
 pub struct ModInstallRequest {
     pub(crate) mods: Vec<InstallableMod>,
-    pub mod_directory: PathBuf,
-    pub animate: bool,
-    pub total_mods: f32,
-    pub installed_mods_cbk: Arc<AtomicI32>,
-    pub joined_thread: Option<thread::JoinHandle<()>>,
-    pub stop_thread: Arc<AtomicBool>,
-    pub chunkdir: Option<PathBuf>,
-    pub kawaii_physics_usmap: Option<PathBuf>,
+    mod_directory: PathBuf,
+    state: InstallState,
+    total_units: usize,
+    progress: Arc<AtomicI32>,
+    stop_thread: Arc<AtomicBool>,
+    chunkdir: Option<PathBuf>,
+    kawaii_physics_usmap: Option<PathBuf>,
     show_terminal_progress: bool,
 }
 impl ModInstallRequest {
@@ -487,22 +493,15 @@ impl ModInstallRequest {
         chunkdir: &Option<PathBuf>,
         kawaii_physics_usmap: &Option<PathBuf>,
     ) -> Self {
-        let len = mods
-            .iter()
-            .filter(|m| m.enabled)
-            .map(install_progress_units)
-            .sum::<usize>()
-            .max(1);
         info!("Created install request");
         let chunkdir = chunkdir.clone();
         let kawaii_physics_usmap = kawaii_physics_usmap.clone();
         Self {
-            animate: false,
             mods,
             mod_directory,
-            total_mods: len as f32,
-            installed_mods_cbk: Arc::new(AtomicI32::new(0)),
-            joined_thread: None,
+            state: InstallState::Ready,
+            total_units: 0,
+            progress: Arc::new(AtomicI32::new(0)),
             stop_thread: Arc::new(AtomicBool::new(false)),
             chunkdir,
             kawaii_physics_usmap,
@@ -566,13 +565,82 @@ impl ModInstallRequest {
         }
     }
 
+    pub(crate) fn is_installing(&self) -> bool {
+        matches!(self.state, InstallState::Running(_))
+    }
+
+    pub(crate) fn request_stop(&self) {
+        self.stop_thread.store(true, SeqCst);
+    }
+
+    pub(crate) fn poll_install(&mut self, ctx: &egui::Context) -> bool {
+        let InstallState::Running(worker) = &self.state else {
+            return false;
+        };
+        if !worker.is_finished() {
+            ctx.request_repaint_after(Duration::from_millis(100));
+            return false;
+        }
+
+        let InstallState::Running(worker) = std::mem::replace(&mut self.state, InstallState::Ready)
+        else {
+            unreachable!();
+        };
+        self.state = InstallState::Finished(worker.join().map_err(|_| {
+            error!("Install worker stopped unexpectedly");
+        }));
+        true
+    }
+
+    fn start_install(&mut self, ctx: &egui::Context) {
+        if let Some(message) = self.missing_kawaii_mapping_error() {
+            rfd::MessageDialog::new()
+                .set_buttons(MessageButtons::Ok)
+                .set_title("Missing mapping file")
+                .set_description(message)
+                .set_level(rfd::MessageLevel::Error)
+                .show();
+            return;
+        }
+
+        let mut mods = self.mods.clone();
+        self.show_terminal_progress = install_needs_to_legacy_console(&mods);
+        if self.show_terminal_progress {
+            crate::install_terminal::clear_terminal();
+            #[cfg(windows)]
+            if crate::has_attached_console() {
+                crate::redirect_stdio();
+            }
+        }
+        self.total_units = mods
+            .iter()
+            .filter(|mod_entry| mod_entry.enabled)
+            .map(install_progress_units)
+            .sum::<usize>()
+            .max(1);
+        let dir = self.mod_directory.clone();
+        let progress = self.progress.clone();
+        let stop_thread = self.stop_thread.clone();
+        let chunkdir = self.chunkdir.clone();
+        let kawaii_physics_usmap = self.kawaii_physics_usmap.clone();
+        self.state = InstallState::Running(thread::spawn(move || {
+            install_mods_in_viewport(
+                &mut mods,
+                &dir,
+                progress,
+                &stop_thread,
+                &chunkdir,
+                &kawaii_physics_usmap,
+            )
+        }));
+        ctx.request_repaint_of(egui::ViewportId::ROOT);
+    }
+
     #[instrument(skip(self, ctx, show_callback), fields(mod_count = self.mods.len(), mod_directory = ?self.mod_directory))]
     pub fn new_mod_dialog(&mut self, ctx: &egui::Context, show_callback: &mut bool, pink_theme: bool) {
         if self.show_terminal_progress {
-            let install_done = self.installed_mods_cbk.load(SeqCst) == -255;
-            if !crate::install_terminal::show_install_terminal(ctx, install_done) {
-                self.show_terminal_progress = false;
-            }
+            self.show_terminal_progress =
+                crate::install_terminal::show_install_terminal(ctx, !self.is_installing());
         }
 
         let viewport_options = egui::ViewportBuilder::default()
@@ -592,123 +660,82 @@ impl ModInstallRequest {
                     "This egui backend doesn't support multiple viewports"
                 );
 
-                setup_custom_style(ctx,pink_theme);
+                if ctx.input(|i| i.viewport().close_requested()) {
+                    if self.is_installing() {
+                        self.request_stop();
+                        ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                    } else {
+                        *show_callback = false;
+                        return;
+                    }
+                }
+
+                setup_custom_style(ctx, pink_theme);
                 egui::TopBottomPanel::bottom("install_mod_bottom_panel")
-                    .min_height(50.)
+                    .min_height(50.0)
                     .show(ctx, |ui| {
-                        ui.set_min_width(ui.available_width());
-                        Flex::horizontal()
-                            .align_items(FlexAlign::Center)
-                            .w_auto()
-                            .h_auto()
-                            .show(ui, |ui| {
-                                let selection_bg_color = ctx.style().visuals.selection.bg_fill;
-
-                                let install_mod = ui.add(
-                                    item(),
-                                    egui::Button::new("Install mod").fill(selection_bg_color),
-                                );
-
-                                let cancel = ui.add(item(), egui::Button::new("Cancel"));
-                                cancel.clicked().then(|| {
-                                    info!("Cancelling install dialog");
-                                    self.stop_thread.store(true, SeqCst);
+                        ui.horizontal(|ui| match &self.state {
+                            InstallState::Ready => {
+                                let can_install =
+                                    self.mods.iter().any(|mod_entry| mod_entry.enabled);
+                                let install_button = egui::Button::new("Install mods")
+                                    .fill(ui.visuals().selection.bg_fill);
+                                let install = ui.add_enabled(can_install, install_button);
+                                if ui.button("Cancel").clicked() {
                                     *show_callback = false;
-                                });
-
-                                if install_mod.clicked() {
-                                    if let Some(message) = self.missing_kawaii_mapping_error() {
-                                        rfd::MessageDialog::new()
-                                            .set_buttons(MessageButtons::Ok)
-                                            .set_title("Missing mapping file")
-                                            .set_description(message)
-                                            .set_level(rfd::MessageLevel::Error)
-                                            .show();
-                                        return;
-                                    }
-
-                                    let mut mods = self.mods.to_vec(); // clone
-                                    let needs_to_legacy_console =
-                                        install_needs_to_legacy_console(&mods);
-                                    if needs_to_legacy_console {
-                                        crate::install_terminal::clear_terminal();
-                                        self.show_terminal_progress = true;
-                                        #[cfg(windows)]
-                                        if crate::has_attached_console() {
-                                            crate::redirect_stdio();
-                                        }
-                                        info!(
-                                            "Starting install worker with egui terminal progress"
-                                        );
-                                    } else {
-                                        info!("Starting install worker");
-                                    }
-                                    self.total_mods =
-                                        mods.iter()
-                                            .filter(|m| m.enabled)
-                                            .map(install_progress_units)
-                                            .sum::<usize>()
-                                            .max(1) as f32;
-                                    self.installed_mods_cbk.store(0, SeqCst);
-
-                                    let dir = self.mod_directory.clone();
-                                    let new_atomic = self.installed_mods_cbk.clone();
-                                    let new_stop_thread = self.stop_thread.clone();
-                                    let chunkdir = self.chunkdir.clone();
-                                    let kawaii_physics_usmap = self.kawaii_physics_usmap.clone();
-                                    self.joined_thread = Some(std::thread::spawn(move || {
-                                        install_mods_in_viewport(
-                                            &mut mods,
-                                            &dir,
-                                            new_atomic,
-                                            &new_stop_thread,
-                                            &chunkdir,
-                                            &kawaii_physics_usmap,
-                                        );
-                                    }));
-                                    self.animate = true;
+                                } else if install.clicked() {
+                                    self.start_install(ctx);
                                 }
-                            });
+                            }
+                            InstallState::Running(_) => {
+                                let stopping = self.stop_thread.load(SeqCst);
+                                if ui
+                                    .add_enabled(
+                                        !stopping,
+                                        egui::Button::new("Stop after current mod"),
+                                    )
+                                    .clicked()
+                                {
+                                    self.request_stop();
+                                }
+                                if self.stop_thread.load(SeqCst) {
+                                    ui.label("Stopping after the current mod…");
+                                }
+                            }
+                            InstallState::Finished(_) => {
+                                if ui.button("Close").clicked() {
+                                    *show_callback = false;
+                                }
+                            }
+                        });
 
-                        let total_mods = self.total_mods;
-                        let installed = self
-                            .installed_mods_cbk
-                            .load(std::sync::atomic::Ordering::SeqCst);
-                        let mut percentage = if total_mods > 0.0 {
-                            installed.max(0) as f32 / total_mods
-                        } else {
-                            0.0
-                        };
-                        percentage = percentage.clamp(0.0, 1.0);
-                        if installed == -255 {
-                            percentage = 1.0;
-                        }
-                        ui.add(
-                            egui::ProgressBar::new(percentage)
-                                .text(format!(
-                                    "Installing assets... {}/{}",
-                                    installed.max(0),
-                                    total_mods as i32
-                                ))
-                                .animate(self.animate)
-                                .show_percentage(),
-                        );
-
-                        if installed == -255 {
-                            self.animate = false;
-                            *show_callback = false;
+                        if self.is_installing() {
+                            let completed_units =
+                                (self.progress.load(SeqCst).max(0) as usize).min(self.total_units);
+                            let fraction = completed_units as f32 / self.total_units as f32;
+                            ui.add(
+                                egui::ProgressBar::new(fraction)
+                                    .text("Installing mods…")
+                                    .animate(true),
+                            );
                         }
                     });
-                egui::CentralPanel::default().show(ctx, |ui| {
-                    ui.label("Mods to install");
-                    ui.separator();
-                    self.table_ui(ui);
+
+                egui::CentralPanel::default().show(ctx, |ui| match &self.state {
+                    InstallState::Finished(Ok(results)) => {
+                        install_results_ui(ui, results);
+                    }
+                    InstallState::Finished(Err(())) => {
+                        ui.heading("Install interrupted");
+                        ui.label("The install stopped unexpectedly. Check the mod folder before trying again.");
+                    }
+                    _ => {
+                        ui.label("Mods to install");
+                        ui.separator();
+                        let editable = !self.is_installing();
+                        ui.add_enabled_ui(editable, |ui| self.table_ui(ui));
+                    }
                 });
-                if ctx.input(|i| i.viewport().close_requested()) {
-                    warn!("Install dialog viewport was closed");
-                    // Tell parent viewport that we should not show next frame:
-                    *show_callback = false;
-                }
             },
         );
     }
@@ -820,6 +847,55 @@ impl ModInstallRequest {
                 }
             });
     }
+}
+
+fn install_results_ui(ui: &mut egui::Ui, results: &[InstallResult]) {
+    let mut counts = [0; 4];
+    for result in results {
+        let index = match result.outcome {
+            InstallOutcome::Installed => 0,
+            InstallOutcome::Failed(_) => 1,
+            InstallOutcome::Skipped => 2,
+            InstallOutcome::Cancelled => 3,
+        };
+        counts[index] += 1;
+    }
+    let summary = counts
+        .into_iter()
+        .zip(["installed", "failed", "skipped", "cancelled"])
+        .filter(|(count, label)| *count > 0 || *label == "installed")
+        .map(|(count, label)| format!("{count} {label}"))
+        .collect::<Vec<_>>()
+        .join(" · ");
+
+    ui.heading("Install results");
+    ui.label(egui::RichText::new(summary).strong());
+    ui.separator();
+    egui::ScrollArea::vertical().show(ui, |ui| {
+        for result in results {
+            let (status, reason) = match &result.outcome {
+                InstallOutcome::Installed => ("Installed", None),
+                InstallOutcome::Failed(reason) => ("Failed", Some(reason.as_str())),
+                InstallOutcome::Skipped => ("Skipped", Some("This mod was unchecked.")),
+                InstallOutcome::Cancelled => (
+                    "Cancelled",
+                    Some("The batch was stopped before this mod started."),
+                ),
+            };
+            ui.horizontal_wrapped(|ui| {
+                let mut status = egui::RichText::new(status).strong();
+                if matches!(result.outcome, InstallOutcome::Failed(_)) {
+                    status = status.color(ui.visuals().error_fg_color);
+                }
+                ui.label(status);
+                ui.label(&result.mod_name);
+            });
+            if let Some(reason) = reason {
+                ui.add(Label::new(reason).wrap().selectable(true));
+            }
+            ui.separator();
+        }
+    });
 }
 
 pub static AES_KEY: LazyLock<AesKey> = LazyLock::new(|| {
@@ -1094,9 +1170,54 @@ pub fn map_dropped_file_to_mods(dropped_files: &[egui::DroppedFile]) -> Vec<Inst
 #[cfg(test)]
 mod tests {
     use super::{
-        install_mod_row_height, is_unsupported_companion_entry, InstallableMod,
-        KawaiiPhysicsAdvancedOptions,
+        egui, install_mod_row_height, install_results_ui, is_unsupported_companion_entry,
+        InstallOutcome, InstallResult, InstallableMod, KawaiiPhysicsAdvancedOptions,
     };
+
+    #[test]
+    fn mixed_install_results_show_successes_and_the_failure_reason() {
+        let results = [
+            InstallResult {
+                mod_name: "First mod".into(),
+                outcome: InstallOutcome::Installed,
+            },
+            InstallResult {
+                mod_name: "Missing texture pack".into(),
+                outcome: InstallOutcome::Failed("Could not copy texture.ucas".into()),
+            },
+            InstallResult {
+                mod_name: "Last mod".into(),
+                outcome: InstallOutcome::Installed,
+            },
+        ];
+        let output = egui::Context::default().run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| install_results_ui(ui, &results));
+        });
+        fn contains_text(shape: &egui::Shape, expected: &str) -> bool {
+            match shape {
+                egui::Shape::Text(text) => text.galley.text() == expected,
+                egui::Shape::Vec(shapes) => {
+                    shapes.iter().any(|shape| contains_text(shape, expected))
+                }
+                _ => false,
+            }
+        }
+        for expected in [
+            "2 installed · 1 failed",
+            "First mod",
+            "Missing texture pack",
+            "Could not copy texture.ucas",
+            "Last mod",
+        ] {
+            assert!(
+                output
+                    .shapes
+                    .iter()
+                    .any(|shape| contains_text(&shape.shape, expected)),
+                "Missing results text: {expected}"
+            );
+        }
+    }
 
     #[test]
     fn expanded_install_options_reserve_their_table_height() {

@@ -19,10 +19,9 @@
 
 | UI Area | Contains |
 | --- | --- |
-| Top bar | `File`, `Settings`, `Donate`, current mod folder, `Browse`, `Open mod folder`, `Launch Game` |
-| Left panel | installed mod list, search, category/tag filters, selected mod actions |
-| Center panel | package file table, file search, path/offset/size/chunk columns, context actions |
-| Details panel | mount point, path hash seed, pak version, category, character info, obfuscation, file count |
+| Top bar | `File`, `Settings`, `Donate`, mod folder controls, `Install mods`, `Launch Game` |
+| Installed mods | mod list, search, category/tag filters, selected mod actions, collapsible package details |
+| Package contents | file search, path/offset/size/chunk columns, context actions. Hover over a shortened path to read it in full. |
 
 ## Install Inputs
 
@@ -36,7 +35,7 @@
 
 ## Install Flow
 
-1. Drag files/folders into window, or use `File -> Install mods` / `File -> Pack folder`.
+1. Drag files or folders into the window, click `Install mods` in the top bar, or use `File -> Pack folder`.
 2. Confirm each install row is enabled.
 3. Check detected category/type.
 4. Adjust output name and options.

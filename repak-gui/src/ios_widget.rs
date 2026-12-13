@@ -17,6 +17,15 @@ use eframe::egui;
 /// toggle_ui(ui, &mut my_bool);
 /// ```
 pub fn toggle_ui(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
+    labeled_toggle_ui(ui, on, "", None)
+}
+
+pub(crate) fn labeled_toggle_ui(
+    ui: &mut egui::Ui,
+    on: &mut bool,
+    label: &str,
+    knob_fill: Option<egui::Color32>,
+) -> egui::Response {
     // Widget code can be broken up in four steps:
     //  1. Decide a size for the widget
     //  2. Allocate space for it
@@ -41,7 +50,7 @@ pub fn toggle_ui(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
 
     // Attach some meta-data to the response which can be used by screen readers:
     response.widget_info(|| {
-        egui::WidgetInfo::selected(egui::WidgetType::Checkbox, ui.is_enabled(), *on, "")
+        egui::WidgetInfo::selected(egui::WidgetType::Checkbox, ui.is_enabled(), *on, label)
     });
 
     // 4. Paint!
@@ -68,8 +77,12 @@ pub fn toggle_ui(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
         // Paint the circle, animating it from left to right with `how_on`:
         let circle_x = egui::lerp((rect.left() + radius)..=(rect.right() - radius), how_on);
         let center = egui::pos2(circle_x, rect.center().y);
-        ui.painter()
-            .circle(center, 0.75 * radius, visuals.bg_fill, visuals.fg_stroke);
+        ui.painter().circle(
+            center,
+            0.75 * radius,
+            knob_fill.unwrap_or(visuals.bg_fill),
+            visuals.fg_stroke,
+        );
     }
 
     // All done! Return the interaction response so the user can check what happened

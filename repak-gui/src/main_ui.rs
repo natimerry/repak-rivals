@@ -45,6 +45,43 @@ use walkdir::WalkDir;
 const VERSION: &'static str = env!("CARGO_PKG_VERSION");
 const RED: Color32 = Color32::from_rgb(255, 31, 75);
 const PINK: Color32 = Color32::from_rgb(255, 105, 180);
+
+#[derive(Clone, Copy)]
+struct LibraryPalette {
+    surface: Color32,
+    panel: Color32,
+    selected: Color32,
+    selected_outline: Color32,
+    outline: Color32,
+}
+
+impl LibraryPalette {
+    const INK: Color32 = Color32::from_rgb(16, 16, 16);
+    const BONE: Color32 = Color32::from_rgb(253, 242, 230);
+    const RIVAL_RED: Color32 = Color32::from_rgb(222, 88, 79);
+
+    fn new(pink: bool) -> Self {
+        const FOLD_RED: Color32 = Color32::from_rgb(149, 47, 45);
+        if pink {
+            Self {
+                surface: Self::BONE,
+                panel: Color32::from_rgb(255, 250, 246),
+                selected: Color32::from_rgb(252, 222, 227),
+                selected_outline: FOLD_RED,
+                outline: Color32::from_rgb(225, 202, 203),
+            }
+        } else {
+            Self {
+                surface: Self::INK,
+                panel: Color32::from_rgb(24, 24, 24),
+                selected: Color32::from_rgb(41, 38, 35),
+                selected_outline: Color32::from_rgb(191, 180, 168),
+                outline: Color32::from_rgb(66, 66, 63),
+            }
+        }
+    }
+}
+
 const DEFAULT_HIDDEN_MATERIAL_BITMAPS: [u64; 3] = [0x0FFF0000, 0x0FFF0000, 0x0EFB0000];
 
 const DEFAULT_HIDDEN_MATERIAL_CREATOR_SLOTS: usize = 32;
@@ -843,11 +880,23 @@ impl RepakModManager {
 
         self.watcher = Some(watcher);
     }
-    fn list_pak_contents(&mut self, ui: &mut egui::Ui) -> Result<(), repak::Error> {
-        ui.label("Files");
+    fn list_pak_contents(&mut self, ui: &mut egui::Ui) {
+        let package_title = self
+            .current_pak_file_idx
+            .and_then(|idx| self.pak_files.get(idx))
+            .and_then(|entry| entry.path.file_stem())
+            .and_then(|name| name.to_str())
+            .map(normalize_mod_display_name);
+        let package_title = package_title.as_deref().unwrap_or("Package contents");
+        self.preview_files_being_dropped(ui.ctx(), ui.available_rect_before_wrap());
+        if let Some(table) = &mut self.table {
+            table.table_ui(ui, package_title);
+            return;
+        }
+
+        ui.heading(package_title);
         ui.separator();
         let ctx = ui.ctx();
-        self.preview_files_being_dropped(ctx, ui.available_rect_before_wrap());
 
         // if files are being dropped
         if self.current_pak_file_idx.is_none() && ctx.input(|i| i.raw.hovered_files.is_empty()) {
@@ -860,20 +909,11 @@ impl RepakModManager {
             painter.text(
                 rect.center(),
                 Align2::CENTER_CENTER,
-                "Drop .pak files or mod folders here",
+                "Select an installed mod or drop mod files here",
                 TextStyle::Heading.resolve(&ctx.style()),
-                if (self.pink_theme) {Color32::BLACK} else {Color32::WHITE},
+                ui.visuals().text_color(),
             );
         }
-        ScrollArea::horizontal()
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                let table = &mut self.table;
-                if let Some(ref mut table) = table {
-                    table.table_ui(ui);
-                }
-            });
-        Ok(())
     }
 
     fn show_pak_details(&mut self, ui: &mut egui::Ui) {
@@ -891,9 +931,22 @@ impl RepakModManager {
         let encrypted = current_mod.encrypted;
         let characteristic = current_mod.characteristic.clone();
 
-        egui::CollapsingHeader::new("Pak details")
-            .default_open(true)
+        egui::CollapsingHeader::new("Package details")
+            .icon(|ui, openness, response| {
+                let size = response.rect.width().min(response.rect.height()).min(16.0);
+                let icon_rect =
+                    egui::Rect::from_center_size(response.rect.center(), egui::Vec2::splat(size));
+                let tint = ui.style().interact(response).text_color();
+                egui::Image::new(egui::include_image!("../icons/chevron-right.svg"))
+                    .tint(tint)
+                    .rotate(openness * std::f32::consts::FRAC_PI_2, egui::Vec2::splat(0.5))
+                    .paint_at(ui, icon_rect);
+            })
             .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.strong("Mod type");
+                    ui.label(characteristic);
+                });
                 match &self.selected_pak_details {
                     Some(SelectedPakDetailsState::Loaded(details))
                         if same_mod_identity(&details.path, &current_mod.path) =>
@@ -938,29 +991,28 @@ impl RepakModManager {
                     ui.add(Label::new(encrypted.to_string()));
                 });
             });
-        ui.horizontal(|ui| {
-            ui.add(Label::new(
-                RichText::new("Mod type: ")
-                    .strong()
-                    .size(self.default_font_size + 1.),
-            ));
-            ui.add(Label::new(characteristic));
-        });
     }
     #[instrument(skip(self, ui))]
-    fn show_pak_files_in_dir(&mut self, ui: &mut egui::Ui) {
+    fn show_pak_files_in_dir(&mut self, ui: &mut egui::Ui, list_height: f32) {
+        let palette = LibraryPalette::new(self.pink_theme);
+        let content_width = (ui.available_width() - ui.spacing().scroll.allocated_width()).max(0.0);
         ScrollArea::vertical()
-            .auto_shrink([false, false])
+            .auto_shrink([false, true])
+            .max_height(list_height)
             .show(ui, |ui| {
+                ui.set_width(content_width);
                 ui.vertical(|ui| {
+                    ui.add(
+                        TextEdit::singleline(&mut self.mod_files_search_query)
+                            .hint_text("Search mods, paths, tags…")
+                            .margin(egui::Margin::symmetric(4, 2))
+                            .desired_width((ui.available_width() - 8.0).max(0.0)),
+                    );
                     ui.horizontal_wrapped(|ui| {
-                        ui.add(
-                            TextEdit::singleline(&mut self.mod_files_search_query)
-                                .hint_text("Search mods, paths, tags...")
-                                .desired_width(230.0),
-                        );
+                        let filter_width = ((ui.available_width() - 64.0) / 2.0).clamp(72.0, 112.0);
                         egui::ComboBox::from_id_salt("category_filter")
-                            .width(145.0)
+                            .width(filter_width)
+                            .wrap_mode(egui::TextWrapMode::Truncate)
                             .selected_text(filter_label(
                                 "Category",
                                 &self.selected_category_filters,
@@ -991,7 +1043,8 @@ impl RepakModManager {
                             });
 
                         egui::ComboBox::from_id_salt("tag_filter")
-                            .width(135.0)
+                            .width(filter_width)
+                            .wrap_mode(egui::TextWrapMode::Truncate)
                             .selected_text(filter_label("Tag", &self.selected_tag_filters))
                             .show_ui(ui, |ui| {
                                 if ui
@@ -1066,56 +1119,47 @@ impl RepakModManager {
                         let is_iostore = self.pak_files[i].is_iostore;
                         // Stripped audio paks are plain paks on purpose and load fine.
                         let is_audio = self.pak_files[i].category == "Audio";
-                        let failure_message = if is_iostore && self.pak_files[i].encrypted {
-                            Some(DECRYPTION_REQUIRED_ROW_MESSAGE)
+                        let (status, failure_message) = if is_iostore && self.pak_files[i].encrypted {
+                            ("Encrypted", Some(DECRYPTION_REQUIRED_ROW_MESSAGE))
                         } else if !is_iostore && self.pak_files[i].stripped {
-                            Some(STRIPPED_PAK_ROW_MESSAGE)
+                            ("Stripped PAK", Some(STRIPPED_PAK_ROW_MESSAGE))
                         } else if !is_iostore && !is_audio {
-                            Some(LEGACY_PAK_MESSAGE)
+                            ("Legacy PAK", Some(LEGACY_PAK_MESSAGE))
                         } else {
-                            None
+                            ("", None)
                         };
                         let is_selected = self.current_pak_file_idx == Some(i);
-let row_fill = match (self.pink_theme, is_selected) {
-    (true, true)   => Color32::from_rgb(255, 215, 230),
-    (true, false)  => Color32::from_rgb(255, 240, 247),
-    (false, true)  => Color32::from_rgb(54, 28, 35),
-    (false, false) => Color32::from_rgb(35, 35, 35),
-};
-
-let row_stroke = Stroke::new(
-    1.0,
-    if is_selected {
-        self.theme_accent()
-    } else if self.pink_theme {
-        Color32::from_rgb(235, 190, 210)
-    } else {
-        Color32::from_rgb(64, 64, 64)
-    },
-);
+                        let row_fill = if is_selected {
+                            palette.selected
+                        } else {
+                            palette.surface
+                        };
+                        let row_outline = if is_selected {
+                            palette.selected_outline
+                        } else {
+                            palette.outline
+                        };
 
                         let mut toggler_clicked = false;
                         let row = egui::Frame::NONE
                             .fill(row_fill)
-                            .stroke(row_stroke)
+                            .stroke(Stroke::new(1.0_f32, row_outline))
                             .corner_radius(4)
                             .inner_margin(egui::Margin::symmetric(8, 6))
                             .show(ui, |ui| {
+                                let switch_width = 2.0 * ui.spacing().interact_size.y;
+                                let label_width = (ui.available_width()
+                                    - switch_width
+                                    - ui.spacing().item_spacing.x)
+                                    .max(0.0);
                                 ui.horizontal(|ui| {
-                                    let left_width = (ui.available_width() - 62.0).max(120.0);
                                     ui.vertical(|ui| {
-                                        ui.set_width(left_width);
-                                        let mut name_text = RichText::new(&display_name)
+                                        ui.set_width(label_width);
+                                        let name_text = RichText::new(&display_name)
                                             .strong()
                                             .size(self.default_font_size);
-                                        if failure_message.is_some() {
-                                            name_text = name_text.color(self.theme_accent());
-                                        }
-                                        ui.add(
-                                            Label::new(name_text)
-                                            .truncate()
-                                            .selectable(false),
-                                        );
+                                        ui.add(Label::new(name_text).truncate().selectable(false))
+                                            .on_hover_text(&display_name);
 
                                         ui.add_space(2.0);
                                         ui.horizontal_wrapped(|ui| {
@@ -1137,6 +1181,15 @@ let row_stroke = Stroke::new(
                                                 category_fill,
                                                 category_stroke,
                                             );
+                                            if failure_message.is_some() {
+                                                self.metadata_chip(
+                                                    ui,
+                                                    status,
+                                                    ui.visuals().text_color(),
+                                                    palette.panel,
+                                                    palette.outline,
+                                                );
+                                            }
                                             for tag in &tag_list {
                                                 let (tag_text, tag_fill, tag_stroke) =
                                                     tag_colors(tag);
@@ -1148,7 +1201,9 @@ let row_stroke = Stroke::new(
                                                     tag_stroke,
                                                 );
                                             }
-                                            if self.show_char_details{
+                                            if self.show_char_details
+                                                && self.pak_files[i].characteristic != "Character (Unknown)"
+                                            {
                                                 let chars = &self.pak_files[i].characteristic;
                                                 let (tag_text, tag_fill, tag_stroke) =
                                                     tag_colors(&chars);
@@ -1163,9 +1218,20 @@ let row_stroke = Stroke::new(
                                         });
                                     });
 
-                                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                                    ui.scope(|ui| {
                                         let mut enabled = pak_enabled;
-                                        let toggler = ui.add(ios_widget::toggle(&mut enabled));
+                                        ui.visuals_mut().selection = Selection {
+                                            bg_fill: LibraryPalette::RIVAL_RED,
+                                            stroke: Stroke::new(1.0_f32, LibraryPalette::BONE),
+                                        };
+                                        let knob_fill =
+                                            (!self.pink_theme || enabled).then_some(LibraryPalette::BONE);
+                                        let toggler = ios_widget::labeled_toggle_ui(
+                                            ui,
+                                            &mut enabled,
+                                            &format!("Enable {display_name}"),
+                                            knob_fill,
+                                        );
                                         if toggler.clicked() {
                                             toggler_clicked  = true;
                                             let toggled_path = pak_path.clone();
@@ -1187,14 +1253,20 @@ let row_stroke = Stroke::new(
                                                 self.pak_files[i].enabled = !enabled;
                                             }
                                         }
-                                    });
-                                });
+                                        toggler.rect
+                                    })
+                                    .inner
+                                })
+                                .inner
                             });
 
                         let row_rect = row.response.rect;
                         let clickable_rect = egui::Rect::from_min_max(
                             row_rect.min,
-                            egui::pos2(row_rect.max.x - 70.0, row_rect.max.y),
+                            egui::pos2(
+                                row.inner.left() - ui.spacing().item_spacing.x,
+                                row_rect.max.y,
+                            ),
                         );
 
                         let hover_text = match failure_message {
@@ -1210,6 +1282,22 @@ let row_stroke = Stroke::new(
                             .on_hover_cursor(egui::CursorIcon::PointingHand)
                             .on_hover_text(hover_text);
 
+                        row_response.widget_info(|| {
+                            egui::WidgetInfo::selected(
+                                egui::WidgetType::SelectableLabel,
+                                true,
+                                is_selected,
+                                &display_name,
+                            )
+                        });
+                        if row_response.has_focus() {
+                            ui.painter().rect_stroke(
+                                clickable_rect.shrink(2.0),
+                                3,
+                                Stroke::new(2.0_f32, palette.selected_outline),
+                                egui::StrokeKind::Inside,
+                            );
+                        }
 
                         if row_response.clicked() && !toggler_clicked{
                             self.select_mod(i);
@@ -1232,17 +1320,25 @@ let row_stroke = Stroke::new(
         fill: Color32,
         stroke: Color32,
     ) {
+        // Composite chips include frame padding even when their labels are truncated.
+        if ui.available_size_before_wrap().x < 48.0 {
+            ui.end_row();
+        }
         egui::Frame::NONE
             .fill(fill)
             .stroke(Stroke::new(1.0_f32, stroke))
             .corner_radius(3)
             .inner_margin(egui::Margin::symmetric(5, 2))
             .show(ui, |ui| {
-                ui.label(
-                    RichText::new(text)
-                        .size((self.default_font_size - 5.0).max(10.0))
-                        .color(text_color),
-                );
+                ui.add(
+                    Label::new(
+                        RichText::new(text)
+                            .size((self.default_font_size - 5.0).max(10.0))
+                            .color(text_color),
+                    )
+                    .truncate(),
+                )
+                .on_hover_text(text);
             });
     }
 
@@ -1901,6 +1997,7 @@ let create_button = Button::new(RichText::new("Create").color(Color32::WHITE))
 
     #[instrument(skip(ctx))]
     pub fn load(ctx: &eframe::CreationContext, path_reset: bool) -> std::io::Result<Self> {
+        egui_extras::install_image_loaders(&ctx.egui_ctx);
         let (tx, rx) = channel();
         let (kawaii_tx, kawaii_rx) = channel();
         register_kawaii_runtime_error_sender(kawaii_tx);
@@ -3130,7 +3227,7 @@ let create_button = Button::new(RichText::new("Create").color(Color32::WHITE))
 
     #[instrument(skip(self, ctx))]
     fn check_drop(&mut self, ctx: &egui::Context) {
-        if !self.game_path.is_dir() {
+        if self.file_drop_viewport_open || !self.game_path.is_dir() {
             return;
         }
         ctx.input(|i| {
@@ -3183,52 +3280,66 @@ let create_button = Button::new(RichText::new("Create").color(Color32::WHITE))
         });
     }
 
+    fn install_disabled_reason(&self) -> Option<&'static str> {
+        if self.file_drop_viewport_open {
+            Some("Close the current install window first.")
+        } else if !self.game_path.is_dir() {
+            Some("Choose a game directory first.")
+        } else {
+            None
+        }
+    }
+
+    fn pick_install_files(&mut self) {
+        let mod_files = FileDialog::new()
+            .set_title("Pick mods")
+            .pick_files()
+            .unwrap_or_default();
+        if mod_files.is_empty() {
+            info!("Install mods cancelled before selecting files");
+            return;
+        }
+
+        let mods = map_paths_to_mods(&mod_files);
+        if mods.is_empty() {
+            error!("Selected files did not contain installable mods");
+            return;
+        }
+
+        self.update_kawaii_usmap_if_needed(mods_need_kawaii_mapping(&mods));
+        info!(selected_mods = mods.len(), "Prepared mods from file picker");
+        self.file_drop_viewport_open = true;
+        self.install_mod_dialog = Some(
+            ModInstallRequest::new(
+                mods,
+                self.game_path.clone(),
+                &self.game_chunk_path,
+                &self.kawaii_physics_usmap,
+            )
+            .with_strip_audio_default(self.strip_audio_mods),
+        );
+    }
+
     #[instrument(skip(self, ui))]
     fn show_menu_bar(&mut self, ui: &mut egui::Ui) -> Result<(), repak::Error> {
         egui::menu::bar(ui, |ui| {
             ui.menu_button("File", |ui| {
-                let msg = match self.game_path.is_dir() {
-                    true => "Drop mod files here",
-                    false => "Choose a game directory first!!!",
-                };
+                let disabled_reason = self.install_disabled_reason();
+                let can_open_install = disabled_reason.is_none();
+                let msg = disabled_reason.unwrap_or_default();
 
                 if ui
-                    .add_enabled(self.game_path.is_dir(), Button::new("Install mods"))
-                    .on_hover_text(msg)
+                    .add_enabled(can_open_install, Button::new("Install mods"))
+                    .on_disabled_hover_text(msg)
                     .clicked()
                 {
-                    ui.close_menu(); // Closes the menu
-                    let mod_files = rfd::FileDialog::new()
-                        .set_title("Pick mods")
-                        .pick_files()
-                        .unwrap_or_default();
-
-                    if mod_files.is_empty() {
-                        info!("Install mods cancelled before selecting files");
-                        return;
-                    }
-
-                    let mods = map_paths_to_mods(&mod_files);
-                    if mods.is_empty() {
-                        error!("Selected files did not contain installable mods");
-                        return;
-                    }
-
-                    self.update_kawaii_usmap_if_needed(mods_need_kawaii_mapping(&mods));
-                    info!(selected_mods = mods.len(), "Prepared mods from file picker");
-                    self.file_drop_viewport_open = true;
-                    self.install_mod_dialog = Some(ModInstallRequest::new(
-                        mods,
-                        self.game_path.clone(),
-                        &self.game_chunk_path,
-                        &self.kawaii_physics_usmap,
-                    )
-                    .with_strip_audio_default(self.strip_audio_mods));
+                    ui.close_menu();
+                    self.pick_install_files();
                 }
 
                 if ui
-                    .add_enabled(self.game_path.is_dir(), Button::new("Pack folder"))
-                    .on_hover_text(msg)
+                    .add_enabled(can_open_install, Button::new("Pack folder"))
+                    .on_disabled_hover_text(msg)
                     .clicked()
                 {
                     ui.close_menu(); // Closes the menu
@@ -3383,17 +3494,23 @@ let create_button = Button::new(RichText::new("Create").color(Color32::WHITE))
         Ok(())
     }
 
-    #[instrument(skip(self, ui))]
-    fn show_file_dialog(&mut self, ui: &mut egui::Ui) {
+    #[instrument(skip(self, ui, palette))]
+    fn show_library_toolbar(&mut self, ui: &mut egui::Ui, palette: LibraryPalette) {
         Flex::horizontal()
             .w_full()
             .align_items(FlexAlign::Center)
             .show(ui, |flex_ui| {
-                flex_ui.add(item(), Label::new("Mod folder:"));
-                flex_ui.add(
-                    item().grow(1.0),
-                    TextEdit::singleline(&mut self.game_path.to_string_lossy().to_string()),
-                );
+                flex_ui.add(item(), Label::new("Mod folder"));
+                let folder_path = self.game_path.to_string_lossy();
+                let mut folder_text = folder_path.as_ref();
+                flex_ui
+                    .add(
+                        item().grow(1.0),
+                        TextEdit::singleline(&mut folder_text)
+                            .desired_width(0.0)
+                            .hint_text("Choose a mod folder"),
+                    )
+                    .on_hover_text(folder_text);
                 let browse_button = flex_ui.add(item(), Button::new("Browse"));
                 if browse_button.clicked() {
                     if let Some(path) = FileDialog::new().pick_folder() {
@@ -3446,43 +3563,106 @@ let create_button = Button::new(RichText::new("Create").color(Color32::WHITE))
                         }
                     }
                 });
-                flex_ui.add_ui(item(), |ui| {
-                    let launch_check = self
-                        .launch_game_paths
-                        .get_or_insert_with(crate::launch_game::detect_game_launch_paths);
-                    let (launch_enabled, hover_text) = match &launch_check {
-                        Ok(paths) => (
-                            true,
-                            format!(
-                                "Launch Marvel Rivals via Steam ({})",
-                                paths.paks_path.display()
-                            ),
-                        ),
-                        Err(e) => (false, e.clone()),
-                    };
-
-                    let button = Button::new(RichText::new("Launch Game").color(Color32::WHITE))
-                        .fill(self.theme_accent())
-                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(255, 86, 118)));
-                    let response = ui
-                        .add_enabled(launch_enabled, button)
-                        .on_hover_text(hover_text);
-
-                    if response.clicked() {
-                        match crate::launch_game::launch_detected_game() {
-                            Ok(()) => info!("Launch game requested"),
-                            Err(e) => {
-                                error!(error = %e, "Failed to launch game");
-                                rfd::MessageDialog::new()
-                                    .set_buttons(MessageButtons::Ok)
-                                    .set_title("Failed to launch game")
-                                    .set_description(e)
-                                    .show();
-                            }
-                        }
-                    }
-                });
+                flex_ui.add_ui(item(), |ui| self.show_library_toolbar_actions(ui, palette));
             });
+    }
+
+    fn show_library_toolbar_actions(&mut self, ui: &mut egui::Ui, palette: LibraryPalette) {
+        let spacing = ui.spacing_mut();
+        spacing.button_padding = egui::vec2(12.0, 6.0);
+        spacing.icon_spacing = 8.0;
+        spacing.item_spacing.x = 8.0;
+        let widgets = &mut ui.visuals_mut().widgets;
+        widgets.inactive.expansion = 0.0;
+        widgets.hovered.expansion = 0.0;
+        widgets.active.expansion = 0.0;
+        widgets.noninteractive.expansion = 0.0;
+
+        let button = |image, label: RichText, color| {
+            let icon = egui::Image::new(image)
+                .fit_to_exact_size(egui::vec2(16.0, 16.0))
+                .tint(color);
+            Button::image_and_text(icon, label.color(color))
+                .corner_radius(5)
+                .min_size(egui::vec2(0.0, 34.0))
+        };
+        let add = |ui: &mut egui::Ui, enabled, button, focus_color| {
+            let response = ui
+                .add_enabled(enabled, button)
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            if response.has_focus() {
+                ui.painter().rect_stroke(
+                    response.rect.shrink(3.0),
+                    3,
+                    Stroke::new(1.0_f32, focus_color),
+                    egui::StrokeKind::Inside,
+                );
+            }
+            response
+        };
+
+        ui.horizontal(|ui| {
+            ui.add_space(6.0);
+            let install_disabled_reason = self.install_disabled_reason();
+            let install = button(
+                egui::include_image!("../icons/arrow-to-tray.svg"),
+                RichText::new("Install mods").strong(),
+                LibraryPalette::INK,
+            )
+            .fill(LibraryPalette::RIVAL_RED)
+            .stroke(Stroke::NONE);
+            if add(ui, install_disabled_reason.is_none(), install, LibraryPalette::INK)
+                .on_disabled_hover_text(install_disabled_reason.unwrap_or_default())
+                .clicked()
+            {
+                self.pick_install_files();
+            }
+
+            let launch_check = self
+                .launch_game_paths
+                .get_or_insert_with(crate::launch_game::detect_game_launch_paths);
+            let (launch_enabled, hover_text) = match launch_check {
+                Ok(paths) => (
+                    true,
+                    format!(
+                        "Launch Marvel Rivals via Steam ({})",
+                        paths.paks_path.display()
+                    ),
+                ),
+                Err(e) => (false, e.clone()),
+            };
+            let (foreground, outline) = if self.pink_theme {
+                (LibraryPalette::INK, Color32::from_rgb(118, 99, 95))
+            } else {
+                (LibraryPalette::BONE, palette.selected_outline)
+            };
+            let launch = button(
+                egui::include_image!("../icons/play.svg"),
+                RichText::new("Launch Game"),
+                foreground,
+            )
+            .fill(Color32::TRANSPARENT)
+            .stroke(Stroke::new(1.0_f32, outline));
+            let response = add(ui, launch_enabled, launch, foreground);
+            let response = if launch_enabled {
+                response.on_hover_text(hover_text)
+            } else {
+                response.on_disabled_hover_text(hover_text)
+            };
+            if response.clicked() {
+                match crate::launch_game::launch_detected_game() {
+                    Ok(()) => info!("Launch game requested"),
+                    Err(e) => {
+                        error!(error = %e, "Failed to launch game");
+                        rfd::MessageDialog::new()
+                            .set_buttons(MessageButtons::Ok)
+                            .set_title("Failed to launch game")
+                            .set_description(e)
+                            .show();
+                    }
+                }
+            }
+        });
     }
 
     #[instrument(skip(pak_path), fields(has_utoc = pak_path.with_extension("utoc").exists(), has_ucas = pak_path.with_extension("ucas").exists()))]
@@ -3575,13 +3755,19 @@ impl eframe::App for RepakModManager {
         self.maybe_show_unstrip_prompt();
         self.show_unstrip_window(ctx);
 
-        let mut collect_pak = false;
-
         if !self.file_drop_viewport_open && self.install_mod_dialog.is_some() {
             self.install_mod_dialog = None;
         }
+        let install_finished = self
+            .install_mod_dialog
+            .as_mut()
+            .is_some_and(|install| install.poll_install(ctx));
+        let install_running = self
+            .install_mod_dialog
+            .as_ref()
+            .is_some_and(ModInstallRequest::is_installing);
 
-        if self.install_mod_dialog.is_none() {
+        if !install_running {
             if let Some(ref receiver) = &self.receiver {
                 while let Ok(event) = receiver.try_recv() {
                     match event.kind {
@@ -3597,60 +3783,79 @@ impl eframe::App for RepakModManager {
                 }
             }
         }
-        // if install_mod_dialog is open we dont want to listen to events
-
-        if self
-            .pending_refresh_at
-            .is_some_and(|deadline| Instant::now() >= deadline)
+        if install_finished
+            || (!install_running
+                && self
+                    .pending_refresh_at
+                    .is_some_and(|deadline| Instant::now() >= deadline))
         {
             self.pending_refresh_at = None;
-            collect_pak = true;
-        }
-
-        if collect_pak {
-            trace!("Filesystem watcher requested mod refresh");
             self.collect_pak_files();
         }
 
-        egui::TopBottomPanel::top("top_panel").show(ctx, |ui| {
-            if let Err(e) = self.show_menu_bar(ui) {
-                error!("Error: {}", e);
-            }
-
-            ui.separator();
-            self.show_file_dialog(ui);
-        });
-
-        egui::SidePanel::left("left_panel")
-            .min_width(300.)
+        let palette = LibraryPalette::new(self.pink_theme);
+        let library_panel = egui::Frame::side_top_panel(&ctx.style())
+            .fill(palette.panel)
+            .inner_margin(egui::Margin::symmetric(14, 10));
+        egui::TopBottomPanel::top("top_panel")
+            .frame(library_panel)
             .show(ctx, |ui| {
-                ui.vertical(|ui| {
-                    ui.set_height(ui.available_height());
-                    ui.label("Mod files");
-                    ui.group(|ui| {
-                        ui.set_width(ui.available_width());
-                        ui.set_height(ui.available_height() * 0.6);
-                        self.show_pak_files_in_dir(ui);
-                    });
+                if let Err(e) = self.show_menu_bar(ui) {
+                    error!("Error: {}", e);
+                }
 
-                    ui.separator();
-
-                    ui.label("Details");
-
-                    ui.group(|ui| {
-                        ui.set_height(ui.available_height());
-                        ui.set_width(ui.available_width());
-                        self.show_pak_details(ui);
-                    });
-                });
+                ui.separator();
+                self.show_library_toolbar(ui, palette);
             });
 
-        egui::CentralPanel::default().show(ctx, |ui| {
-            self.list_pak_contents(ui).expect("TODO: panic message");
-        });
+        egui::SidePanel::left("left_panel")
+            .default_width(320.0)
+            .width_range(300.0..=340.0)
+            .frame(library_panel)
+            .show(ctx, |ui| {
+                if !self.pink_theme {
+                    ui.visuals_mut().override_text_color = Some(LibraryPalette::BONE);
+                }
+                ui.heading("Installed mods");
+                ui.separator();
+                let list_height = if self.current_pak_file_idx.is_some() {
+                    ui.available_height() * 0.65
+                } else {
+                    ui.available_height()
+                };
+                self.show_pak_files_in_dir(ui, list_height);
+                if self.current_pak_file_idx.is_some() {
+                    ui.separator();
+                    self.show_pak_details(ui);
+                }
+            });
+
+        let contents_panel = egui::Frame::central_panel(&ctx.style())
+            .fill(palette.surface)
+            .inner_margin(egui::Margin::symmetric(14, 10));
+        egui::CentralPanel::default()
+            .frame(contents_panel)
+            .show(ctx, |ui| {
+                if !self.pink_theme {
+                    ui.visuals_mut().override_text_color = Some(LibraryPalette::BONE);
+                }
+                let text_color = ui.visuals().text_color();
+                ui.visuals_mut().selection = Selection {
+                    bg_fill: palette.selected,
+                    stroke: Stroke::new(1.0_f32, text_color),
+                };
+                self.list_pak_contents(ui);
+            });
 
         if ctx.input(|i| i.viewport().close_requested()) {
-            if let Err(e) = self.save_state() {
+            if let Some(install) = self
+                .install_mod_dialog
+                .as_ref()
+                .filter(|install| install.is_installing())
+            {
+                install.request_stop();
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            } else if let Err(e) = self.save_state() {
                 warn!(error = %e, "Failed to save config while closing");
             }
         }
@@ -4082,7 +4287,142 @@ fn normalized_mod_identity_string(path: &Path) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::touches_outside_characters_prefix;
+    use super::{
+        touches_outside_characters_prefix, LibraryPalette, ModEntry, ModFileSignature,
+        ModTagAssignment, RepakModManager,
+    };
+    use eframe::egui;
+    use std::path::PathBuf;
+
+    #[test]
+    fn toolbar_actions_share_a_row_with_a_visible_disabled_launch_outline() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut app = RepakModManager {
+            game_path: folder.path().to_path_buf(),
+            launch_game_paths: Some(Err("Steam is unavailable".to_owned())),
+            ..Default::default()
+        };
+        let ctx = egui::Context::default();
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1_100.0, 650.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::TopBottomPanel::top("toolbar_test").show(ctx, |ui| {
+                    app.show_library_toolbar(ui, LibraryPalette::new(false));
+                });
+            },
+        );
+        let border_at = |label| {
+            let label_center = output
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.job.text == label => {
+                        Some(text.pos + text.galley.size() * 0.5)
+                    }
+                    _ => None,
+                })
+                .expect("toolbar action label should be visible");
+            output
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Rect(border)
+                        if (30.0..42.0).contains(&border.rect.height())
+                            && border.rect.width() < 220.0
+                            && border.rect.contains(label_center) =>
+                    {
+                        Some(border)
+                    }
+                    _ => None,
+                })
+                .expect("toolbar action frame should be visible")
+        };
+
+        let install = border_at("Install mods");
+        let launch = border_at("Launch Game");
+        assert_eq!(install.fill, LibraryPalette::RIVAL_RED);
+        assert_eq!(launch.fill, egui::Color32::TRANSPARENT);
+        assert!(launch.stroke.width > 0.0);
+        assert!((install.rect.height() - launch.rect.height()).abs() <= 1.0);
+        assert!((install.rect.center().y - launch.rect.center().y).abs() <= 1.0);
+        assert!(install.rect.right() < launch.rect.left());
+        assert!(launch.rect.right() >= 1_070.0);
+    }
+
+    #[test]
+    fn mod_library_keeps_the_toggle_inside_the_rail_with_long_metadata() {
+        let path = PathBuf::from(format!("{}.pak", "Long asset name ".repeat(8)));
+        let mut app = RepakModManager {
+            default_font_size: 18.0,
+            show_char_details: true,
+            pak_files: vec![ModEntry {
+                path: path.clone(),
+                enabled: true,
+                is_iostore: false,
+                signature: ModFileSignature {
+                    size: 0,
+                    modified_secs: 0,
+                },
+                category: "Character".to_owned(),
+                characteristic: "Very long character name ".repeat(8),
+                obfuscated: String::new(),
+                encrypted: false,
+                outside_characters: false,
+                stripped: false,
+                metadata_pending: false,
+                file_count: None,
+            }],
+            mod_tags: vec![ModTagAssignment {
+                path,
+                tags: vec!["longtag".repeat(12)],
+            }],
+            ..Default::default()
+        };
+        let ctx = egui::Context::default();
+        let mut sidebar_right = 0.0;
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1_100.0, 650.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                sidebar_right = egui::SidePanel::left("library_test")
+                    .default_width(320.0)
+                    .width_range(300.0..=340.0)
+                    .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(14, 10)))
+                    .show(ctx, |ui| app.show_pak_files_in_dir(ui, 500.0))
+                    .response
+                    .rect
+                    .right();
+            },
+        );
+        assert!(sidebar_right <= 321.0, "library occupied {sidebar_right}px");
+        assert!(
+            output.shapes.iter().any(|shape| {
+                matches!(&shape.shape, egui::Shape::Circle(circle)
+                    if circle.fill == LibraryPalette::BONE
+                        && circle.center.x + circle.radius <= shape.clip_rect.right())
+            }),
+            "enabled toggle thumb should be fully visible"
+        );
+        assert!(
+            output.shapes.iter().any(|shape| {
+                matches!(&shape.shape, egui::Shape::Rect(rect)
+                    if rect.fill == LibraryPalette::RIVAL_RED
+                        && rect.rect.right() <= shape.clip_rect.right())
+            }),
+            "enabled toggle track should be red and fully visible"
+        );
+    }
 
     #[test]
     fn detects_packages_outside_the_characters_prefix() {
