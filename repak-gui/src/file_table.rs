@@ -1,40 +1,61 @@
+use crate::conflicts::{asset_key, asset_type};
 use crate::utoc_utils::read_utoc;
 use eframe::egui;
 use eframe::egui::OutputCommand::CopyText;
-use eframe::egui::RichText;
+use eframe::egui::{Color32, RichText, Stroke};
 use egui_extras::{Column, TableBuilder};
 use repak::PakReader;
 use rfd::FileDialog;
 use sha2::Digest;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use tracing::{info, instrument};
 
-const MIN_PATH_WIDTH: f32 = 144.0;
-const PAK_METADATA_WIDTH: f32 = 96.0;
-const IOSTORE_METADATA_WIDTH: f32 = 112.0;
+const ROW_HEIGHT: f32 = 30.0;
+const ARROW_SLOT: f32 = 18.0;
+const ASSET_TYPE_WIDTH: f32 = 150.0;
+const CONFLICTS_WIDTH: f32 = 230.0;
 
-fn file_path_column_width(table_width: f32, showing_utoc: bool, column_spacing: f32) -> f32 {
-    let reserved_width = if showing_utoc {
-        2.0 * (IOSTORE_METADATA_WIDTH + column_spacing)
+pub(crate) fn icon<'a>(source: egui::ImageSource<'a>, color: Color32) -> egui::Image<'a> {
+    egui::Image::new(source)
+        .fit_to_exact_size(egui::vec2(16.0, 16.0))
+        .tint(color)
+}
+
+/// Amber used for conflicts this mod wins; red (the accent) marks conflicts it loses.
+pub(crate) fn conflict_win_color(dark_mode: bool) -> Color32 {
+    if dark_mode {
+        Color32::from_rgb(232, 186, 92)
     } else {
-        3.0 * (PAK_METADATA_WIDTH + column_spacing)
-    };
-    (table_width - reserved_width).max(MIN_PATH_WIDTH)
+        Color32::from_rgb(150, 92, 8)
+    }
 }
 
 pub struct FileTable {
-    striped: bool,
-    resizable: bool,
-    clickable: bool,
-    // scroll_to_row_slider: usize,
-    // scroll_to_row: Option<usize>,
     file_contents: Vec<FileEntry>,
-    selection: usize,
+    views: Vec<EntryView>,
+    selection: Option<usize>,
     showing_utoc: bool,
     search_query: String,
+    root: Vec<String>,
+    folders: Vec<Folder>,
+    collapsed: HashSet<usize>,
+    conflicts: HashMap<String, AssetConflictInfo>,
+}
+
+struct Folder {
+    /// Path relative to the shared root; empty for files that sit directly in it.
+    rel: String,
+    entries: Vec<usize>,
+}
+
+#[derive(Clone, Copy)]
+enum TableRow {
+    Folder(usize),
+    File { entry: usize, nested: bool, last: bool },
 }
 
 #[derive(Clone, Debug)]
@@ -50,298 +71,671 @@ pub(crate) struct FileEntry {
     pub(crate) bulkdata: Option<usize>,
     pub(crate) package_data: Option<usize>,
 }
-impl Default for FileTable {
-    fn default() -> Self {
-        Self {
-            striped: true,
-            resizable: true,
-            clickable: true,
-            file_contents: vec![],
-            selection: usize::MAX,
-            showing_utoc: false,
-            search_query: String::new(),
-        }
-    }
+
+struct EntryView {
+    name: String,
+    key: String,
+    asset_type: &'static str,
+}
+
+/// How one asset of the shown mod collides with other enabled mods.
+#[derive(Clone)]
+pub(crate) struct AssetConflictInfo {
+    pub(crate) wins: bool,
+    pub(crate) winner: String,
+    /// Other mods containing the asset, highest load priority first.
+    pub(crate) others: Vec<String>,
 }
 
 impl FileTable {
     pub fn new(pak_reader: &PakReader, pak_path: &Path) -> Self {
         // If the utoc exists, use the utoc
+        let utoc_path = pak_path.with_extension("utoc");
+        let showing_utoc = utoc_path.exists();
 
-        let mut utoc_path = pak_path.to_path_buf();
-        utoc_path.set_extension("utoc");
-
-        let file_entries = {
-            if utoc_path.exists() {
-                read_utoc(&utoc_path, pak_reader, pak_path)
-            } else {
-                let entries = pak_reader.files().to_vec();
-
-                entries
-                    .iter()
-                    .map(|entry| {
-                        let entry_pak = pak_reader.get_file_entry(entry).unwrap();
-                        FileEntry {
-                            file_path: entry.clone(),
-                            pak_path: PathBuf::from(pak_path),
-                            pak_reader: pak_reader.clone(),
-                            // entry: pak_reader.get_file_entry(entry).unwrap(),
-                            compressed: entry_pak.compressed.to_string(),
-                            uncompressed: entry_pak.uncompressed.to_string(),
-                            offset: format!("{:#x}", entry_pak.offset),
-                            bulkdata: None,
-                            package_data: None,
-                        }
-                    })
-                    .collect::<Vec<_>>()
-            }
+        let file_contents = if showing_utoc {
+            read_utoc(&utoc_path, pak_reader, pak_path)
+        } else {
+            pak_reader
+                .files()
+                .iter()
+                .map(|entry| {
+                    let entry_pak = pak_reader.get_file_entry(entry).unwrap();
+                    FileEntry {
+                        file_path: entry.clone(),
+                        pak_path: PathBuf::from(pak_path),
+                        pak_reader: pak_reader.clone(),
+                        compressed: entry_pak.compressed.to_string(),
+                        uncompressed: entry_pak.uncompressed.to_string(),
+                        offset: format!("{:#x}", entry_pak.offset),
+                        bulkdata: None,
+                        package_data: None,
+                    }
+                })
+                .collect::<Vec<_>>()
         };
 
+        Self::from_entries(file_contents, showing_utoc)
+    }
+
+    fn from_entries(file_contents: Vec<FileEntry>, showing_utoc: bool) -> Self {
+        let (root, folders) = build_tree(&file_contents);
+        let views = file_contents
+            .iter()
+            .map(|entry| EntryView {
+                name: entry
+                    .file_path
+                    .rsplit(['/', '\\'])
+                    .next()
+                    .unwrap_or(&entry.file_path)
+                    .to_string(),
+                key: asset_key(&entry.file_path),
+                asset_type: asset_type(&entry.file_path),
+            })
+            .collect();
         Self {
-            file_contents: file_entries,
-            showing_utoc: utoc_path.exists(),
-            ..Default::default()
+            file_contents,
+            views,
+            selection: None,
+            showing_utoc,
+            search_query: String::new(),
+            root,
+            folders,
+            collapsed: HashSet::new(),
+            conflicts: HashMap::new(),
         }
     }
 
-    pub fn table_ui(&mut self, ui: &mut egui::Ui, package_title: &str) {
-        let table_width = ui.available_width();
-        let search_width = (table_width * 0.38).min(320.0);
-        let title_width = (table_width - search_width - 80.0).max(0.0);
+    pub fn asset_keys(&self) -> Vec<String> {
+        let mut keys = self
+            .views
+            .iter()
+            .map(|view| view.key.clone())
+            .collect::<Vec<_>>();
+        keys.sort_unstable();
+        keys.dedup();
+        keys
+    }
+
+    pub fn set_conflicts(&mut self, conflicts: HashMap<String, AssetConflictInfo>) {
+        self.conflicts = conflicts;
+    }
+
+    fn visible_rows(&self, query: &str) -> Vec<TableRow> {
+        let mut rows = Vec::new();
+        for (folder_idx, folder) in self.folders.iter().enumerate() {
+            let entries = folder
+                .entries
+                .iter()
+                .copied()
+                .filter(|idx| {
+                    query.is_empty()
+                        || self.file_contents[*idx]
+                            .file_path
+                            .to_lowercase()
+                            .contains(query)
+                })
+                .collect::<Vec<_>>();
+            if entries.is_empty() {
+                continue;
+            }
+            let nested = !folder.rel.is_empty();
+            if nested {
+                rows.push(TableRow::Folder(folder_idx));
+                if query.is_empty() && self.collapsed.contains(&folder_idx) {
+                    continue;
+                }
+            }
+            let count = entries.len();
+            rows.extend(
+                entries
+                    .into_iter()
+                    .enumerate()
+                    .map(|(pos, entry)| TableRow::File {
+                        entry,
+                        nested,
+                        last: pos + 1 == count,
+                    }),
+            );
+        }
+        rows
+    }
+
+    fn show_toolbar(&mut self, ui: &mut egui::Ui) {
+        let weak = ui.visuals().weak_text_color();
+        let text = ui.visuals().text_color();
+        let search_width = (ui.available_width() * 0.36).clamp(160.0, 300.0);
         ui.horizontal(|ui| {
+            ui.set_min_height(34.0);
+            ui.add(icon(egui::include_image!("../icons/folder.svg"), weak));
+            let crumb_width = (ui.available_width() - search_width - 48.0).max(80.0);
+            let root_path = format!("/{}", self.root.join("/"));
             ui.allocate_ui_with_layout(
-                egui::vec2(title_width, 0.0),
+                egui::vec2(crumb_width, 24.0),
                 egui::Layout::left_to_right(egui::Align::Center),
                 |ui| {
-                    ui.set_min_width(title_width);
-                    ui.add(egui::Label::new(RichText::new(package_title).heading()).truncate())
-                        .on_hover_text(package_title);
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    if self.root.is_empty() {
+                        ui.label(RichText::new("/").color(text));
+                    }
+                    for (idx, crumb) in self.root.iter().enumerate() {
+                        if idx > 0 {
+                            ui.label(RichText::new("/").color(weak));
+                        }
+                        ui.add(
+                            egui::Label::new(RichText::new(crumb).color(text))
+                                .selectable(false)
+                                .truncate(),
+                        );
+                    }
+                    let copy = egui::Button::image(icon(
+                        egui::include_image!("../icons/copy.svg"),
+                        weak,
+                    ))
+                    .frame(false);
+                    if ui
+                        .add(copy)
+                        .on_hover_text(format!("Copy folder path\n{root_path}"))
+                        .clicked()
+                    {
+                        ui.ctx().copy_text(root_path.clone());
+                    }
                 },
             );
-            ui.add(
-                egui::TextEdit::singleline(&mut self.search_query)
-                    .hint_text("Search package files…")
-                    .desired_width(search_width),
-            );
-            if ui
-                .add_enabled(!self.search_query.is_empty(), egui::Button::new("Clear"))
-                .clicked()
-            {
-                self.search_query.clear();
-            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                search_field(ui, &mut self.search_query, "Find file", search_width);
+            });
         });
-        ui.separator();
-        ui.add_space(8.0);
+    }
 
-        let search_query = self.search_query.trim().to_lowercase();
-        let filtered_indices: Option<Vec<usize>> = if search_query.is_empty() {
-            None
-        } else {
-            Some(
-                self.file_contents
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, entry)| entry.file_path.to_lowercase().contains(&search_query))
-                    .map(|(idx, _)| idx)
-                    .collect(),
-            )
-        };
-        let row_count = filtered_indices
-            .as_ref()
-            .map(|indices| indices.len())
-            .unwrap_or(self.file_contents.len());
+    pub fn table_ui(&mut self, ui: &mut egui::Ui, accent: Color32) {
+        self.show_toolbar(ui);
+        ui.add_space(6.0);
 
-        let available_height = ui.available_height();
-        let path_width = file_path_column_width(
-            table_width - ui.spacing().scroll.allocated_width(),
-            self.showing_utoc,
-            ui.spacing().item_spacing.x,
-        );
-        let path_width_id = ui.id().with("file_table_path_width");
-        let path_width_changed = ui.data_mut(|data| {
-            let previous = data.get_temp::<f32>(path_width_id);
-            if previous != Some(path_width) {
-                data.insert_temp(path_width_id, path_width);
-                return true;
-            }
-            false
-        });
-        let metadata_width = if self.showing_utoc {
-            IOSTORE_METADATA_WIDTH
-        } else {
-            PAK_METADATA_WIDTH
-        };
-        let metadata_column = || {
-            Column::remainder()
-                .at_least(metadata_width)
-                .clip(true)
-                .resizable(false)
-        };
-        let mut table = TableBuilder::new(ui)
-            .striped(self.striped)
-            .resizable(self.resizable)
-            .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
-            .column(
-                Column::initial(path_width)
-                    .at_least(MIN_PATH_WIDTH)
-                    .clip(true)
-                    .resizable(true)
-                    .at_most(path_width),
-            )
-            .column(metadata_column())
-            .column(metadata_column())
-            .min_scrolled_height(0.0)
-            .max_scroll_height(available_height);
-
-        if !self.showing_utoc {
-            table = table.column(metadata_column());
-        }
-
-        if self.clickable {
-            table = table.sense(egui::Sense::click());
-        }
-
-        // egui remembers a resized column's width. Fit it again when the viewport changes.
-        if path_width_changed {
-            table.reset();
-        }
-
-        table
-            .header(20.0, |mut header| {
-                header.col(|ui| {
-                    ui.label("Path");
-                });
-
-                if self.showing_utoc {
-                    header.col(|ui| {
-                        ui.label("Bulk data").on_hover_text("Bulk data chunks");
-                    });
-
-                    header.col(|ui| {
-                        ui.label("Package data").on_hover_text("Package data chunks");
-                    });
+        let query = self.search_query.trim().to_lowercase();
+        let rows = self.visible_rows(&query);
+        if rows.is_empty() {
+            ui.add_space(24.0);
+            ui.vertical_centered(|ui| {
+                ui.weak(if query.is_empty() {
+                    "This mod has no files"
                 } else {
-                    header.col(|ui| {
-                        ui.label("Offset");
-                    });
-
-                    header.col(|ui| {
-                        ui.label("Compressed");
-                    });
-                    header.col(|ui| {
-                        ui.label("Size").on_hover_text("Uncompressed size");
-                    });
-                }
-                // header.col(|ui| {
-                //     ui.label("Compression Slot");
-                // });
-            })
-            .body(|body| {
-                body.rows(20.0, row_count, |mut row| {
-                    let filtered_row_idx = row.index();
-                    let row_idx = filtered_indices
-                        .as_ref()
-                        .map(|indices| indices[filtered_row_idx])
-                        .unwrap_or(filtered_row_idx);
-
-                    let entry = &mut self.file_contents[row_idx];
-                    row.set_selected(self.selection == row_idx);
-                    row.col(|ui| {
-                        let path = ui
-                            .add(egui::Label::new(entry.file_path.as_str()).truncate())
-                            .on_hover_text(entry.file_path.as_str());
-                        if path.clicked() {
-                            self.selection = row_idx;
-                        };
-                    })
-                    .1
-                    .context_menu(|ui| show_ctx_menu(ui, entry, self.showing_utoc));
-
-                    if self.showing_utoc {
-                        row.col(|ui| {
-                            ui.label(&entry.bulkdata.unwrap_or(0).to_string());
-                        });
-                        row.col(|ui| {
-                            ui.label(&entry.package_data.unwrap_or(0).to_string());
-                        });
-                    } else {
-                        row.col(|ui| {
-                            ui.label(&entry.offset);
-                        });
-                        row.col(|ui| {
-                            ui.label(&entry.compressed);
-                        });
-                        row.col(|ui| {
-                            ui.label(&entry.uncompressed);
-                        });
-                    }
-
-                    self.toggle_row_selection(row_idx, &row.response());
+                    "No files match your search"
                 });
             });
-    }
-    fn toggle_row_selection(&mut self, row_index: usize, row_response: &egui::Response) {
-        if row_response.clicked() {
-            self.selection = row_index;
+            return;
+        }
+
+        let text_size = body_size(ui);
+        let line_color = ui.visuals().widgets.noninteractive.bg_stroke.color;
+        let weak = ui.visuals().weak_text_color();
+        let wins_color = conflict_win_color(ui.visuals().dark_mode);
+        let mut toggle_folder = None;
+        let mut clicked_file = None;
+        let available_height = ui.available_height();
+        let showing_utoc = self.showing_utoc;
+
+        TableBuilder::new(ui)
+            .striped(false)
+            .sense(egui::Sense::click())
+            .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
+            .column(Column::remainder().at_least(160.0).clip(true))
+            .column(Column::exact(ASSET_TYPE_WIDTH).clip(true))
+            .column(Column::exact(CONFLICTS_WIDTH).clip(true))
+            .min_scrolled_height(0.0)
+            .max_scroll_height(available_height)
+            .header(30.0, |mut header| {
+                for title in ["Name", "Asset type", "Conflicts"] {
+                    header.col(|ui| {
+                        ui.add(egui::Label::new(RichText::new(title).color(weak)).selectable(false));
+                    });
+                }
+            })
+            .body(|body| {
+                body.rows(ROW_HEIGHT, rows.len(), |mut row| match rows[row.index()] {
+                    TableRow::Folder(folder_idx) => {
+                        let folder = &self.folders[folder_idx];
+                        let open = !query.is_empty() || !self.collapsed.contains(&folder_idx);
+                        row.col(|ui| {
+                            let rect = ui.max_rect();
+                            let arrow_rect = egui::Rect::from_center_size(
+                                egui::pos2(rect.left() + ARROW_SLOT / 2.0, rect.center().y),
+                                egui::Vec2::splat(16.0),
+                            );
+                            icon(egui::include_image!("../icons/chevron-right.svg"), weak)
+                                .rotate(
+                                    if open { std::f32::consts::FRAC_PI_2 } else { 0.0 },
+                                    egui::Vec2::splat(0.5),
+                                )
+                                .paint_at(ui, arrow_rect);
+                            ui.add_space(ARROW_SLOT + 6.0);
+                            ui.add(icon(egui::include_image!("../icons/folder.svg"), weak));
+                            ui.add(
+                                egui::Label::new(RichText::new(&folder.rel).strong())
+                                    .selectable(false)
+                                    .truncate(),
+                            );
+                        });
+                        row.col(|ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!("{} files", folder.entries.len()))
+                                        .color(weak),
+                                )
+                                .selectable(false),
+                            );
+                        });
+                        row.col(|ui| {
+                            let conflicts = folder
+                                .entries
+                                .iter()
+                                .filter(|idx| self.conflicts.contains_key(&self.views[**idx].key))
+                                .count();
+                            if conflicts > 0 {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(format!("{conflicts} with conflicts"))
+                                            .color(weak),
+                                    )
+                                    .selectable(false),
+                                );
+                            }
+                        });
+                        if row.response().clicked() {
+                            toggle_folder = Some(folder_idx);
+                        }
+                    }
+                    TableRow::File {
+                        entry: entry_idx,
+                        nested,
+                        last,
+                    } => {
+                        let view = &self.views[entry_idx];
+                        row.set_selected(self.selection == Some(entry_idx));
+                        row.col(|ui| {
+                            if nested {
+                                let rect = ui.max_rect();
+                                let x = rect.left() + ARROW_SLOT / 2.0;
+                                let bottom = if last { rect.center().y } else { rect.bottom() };
+                                let stroke = Stroke::new(1.0_f32, line_color);
+                                ui.painter()
+                                    .line_segment([egui::pos2(x, rect.top()), egui::pos2(x, bottom)], stroke);
+                                ui.painter().line_segment(
+                                    [
+                                        egui::pos2(x, rect.center().y),
+                                        egui::pos2(x + 14.0, rect.center().y),
+                                    ],
+                                    stroke,
+                                );
+                                ui.add_space(ARROW_SLOT + 18.0);
+                            }
+                            ui.add(icon(egui::include_image!("../icons/file.svg"), weak));
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&view.name).monospace().size(text_size),
+                                )
+                                .selectable(false)
+                                .truncate(),
+                            )
+                            .on_hover_text(entry_hover_text(
+                                &self.file_contents[entry_idx],
+                                showing_utoc,
+                            ));
+                        });
+                        row.col(|ui| {
+                            ui.add(
+                                egui::Label::new(RichText::new(view.asset_type).color(weak))
+                                    .selectable(false)
+                                    .truncate(),
+                            );
+                        });
+                        row.col(|ui| match self.conflicts.get(&view.key) {
+                            Some(info) => conflict_cell(ui, info, accent, wins_color),
+                            None => {
+                                ui.add(
+                                    egui::Label::new(RichText::new("—").color(weak))
+                                        .selectable(false),
+                                )
+                                .on_hover_text("No other enabled mod changes this asset");
+                            }
+                        });
+
+                        let entry = &self.file_contents[entry_idx];
+                        let response = row.response();
+                        if response.clicked() {
+                            clicked_file = Some(entry_idx);
+                        }
+                        response.context_menu(|ui| show_ctx_menu(ui, entry, showing_utoc));
+                    }
+                });
+            });
+
+        if let Some(folder_idx) = toggle_folder {
+            if !self.collapsed.remove(&folder_idx) {
+                self.collapsed.insert(folder_idx);
+            }
+        }
+        if let Some(entry_idx) = clicked_file {
+            self.selection = Some(entry_idx);
         }
     }
+}
+
+pub(crate) const LOAD_ORDER_NOTE: &str = "Mods ending in _P load after plain paks. Among those, \
+the name that sorts last alphabetically wins.";
+
+/// Structured hover card for asset conflicts. Popups do not inherit the panels' text
+/// color override, so every color here is explicit.
+pub(crate) fn conflict_tooltip_ui(
+    ui: &mut egui::Ui,
+    headline: &str,
+    headline_color: Color32,
+    detail: Option<&str>,
+    mods: &[(String, bool)],
+) {
+    let strong = ui.visuals().strong_text_color();
+    let weak = ui.visuals().weak_text_color();
+    ui.set_max_width(340.0);
+    ui.spacing_mut().item_spacing.y = 6.0;
+    ui.horizontal(|ui| {
+        ui.add(icon(egui::include_image!("../icons/warning.svg"), headline_color));
+        ui.label(RichText::new(headline).strong().color(headline_color));
+    });
+    if let Some(detail) = detail {
+        ui.label(RichText::new(detail).color(strong));
+    }
+    ui.add_space(2.0);
+    ui.label(RichText::new("ALSO CHANGED BY").small().color(weak));
+    for (name, used_in_game) in mods {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(format!("• {name}")).color(strong));
+            if *used_in_game {
+                chip(ui, "used in game", headline_color, Color32::TRANSPARENT, headline_color);
+            }
+        });
+    }
+    ui.separator();
+    ui.label(RichText::new(LOAD_ORDER_NOTE).small().color(weak));
+}
+
+pub(crate) fn chip(
+    ui: &mut egui::Ui,
+    text: &str,
+    text_color: Color32,
+    fill: Color32,
+    stroke: Color32,
+) -> egui::Response {
+    let size = (body_size(ui) - 2.0).max(10.0);
+    egui::Frame::NONE
+        .fill(fill)
+        .stroke(Stroke::new(1.0_f32, stroke))
+        .corner_radius(3)
+        .inner_margin(egui::Margin::symmetric(5, 1))
+        .show(ui, |ui| {
+            ui.add(
+                egui::Label::new(RichText::new(text).size(size).color(text_color))
+                    .selectable(false),
+            );
+        })
+        .response
+}
+
+pub(crate) fn body_size(ui: &egui::Ui) -> f32 {
+    egui::TextStyle::Body.resolve(ui.style()).size
+}
+
+pub(crate) const CONTROL_HEIGHT: f32 = 34.0;
+
+/// Outlined search box with a leading magnifier, `CONTROL_HEIGHT` tall so it lines up
+/// with the icon buttons beside it.
+pub(crate) fn search_field(ui: &mut egui::Ui, query: &mut String, hint: &str, width: f32) -> egui::Response {
+    let weak = ui.visuals().weak_text_color();
+    egui::Frame::NONE
+        .stroke(ui.visuals().widgets.inactive.bg_stroke)
+        .fill(ui.visuals().extreme_bg_color)
+        .corner_radius(5)
+        .inner_margin(egui::Margin::symmetric(8, 0))
+        .show(ui, |ui| {
+            // Margins plus the 1px stroke, which egui counts in the frame size.
+            let inner = egui::vec2((width - 18.0).max(0.0), CONTROL_HEIGHT - 2.0);
+            ui.allocate_ui_with_layout(inner, egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.set_min_size(inner);
+                ui.add(icon(egui::include_image!("../icons/search.svg"), weak));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if !query.is_empty()
+                        && ui
+                            .add(egui::Button::new(RichText::new("✖").color(weak)).frame(false))
+                            .on_hover_text("Clear")
+                            .clicked()
+                    {
+                        query.clear();
+                    }
+                    ui.add(
+                        egui::TextEdit::singleline(query)
+                            .hint_text(hint)
+                            .frame(false)
+                            .desired_width(ui.available_width()),
+                    )
+                })
+                .inner
+            })
+            .inner
+        })
+        .inner
+}
+
+fn conflict_cell(ui: &mut egui::Ui, info: &AssetConflictInfo, accent: Color32, wins_color: Color32) {
+    let (text, color, headline, detail) = if info.wins {
+        let count = info.others.len();
+        let plural = if count == 1 { "" } else { "s" };
+        (
+            format!("Overrides {count} mod{plural}"),
+            wins_color,
+            "This mod's version is used",
+            "It loads after every other mod that changes this asset.",
+        )
+    } else {
+        (
+            format!("Lost to {}", info.winner),
+            accent,
+            "Overridden in game",
+            "Another mod loads later, so this mod's version of the asset is ignored.",
+        )
+    };
+    let mods = info
+        .others
+        .iter()
+        .map(|name| (name.clone(), !info.wins && *name == info.winner))
+        .collect::<Vec<_>>();
+
+    ui.add(icon(egui::include_image!("../icons/warning.svg"), color));
+    ui.add(
+        egui::Label::new(RichText::new(text).color(color))
+            .selectable(false)
+            .truncate(),
+    )
+    .on_hover_ui(|ui| conflict_tooltip_ui(ui, headline, color, Some(detail), &mods));
+}
+
+fn entry_hover_text(entry: &FileEntry, is_utoc: bool) -> String {
+    if is_utoc {
+        format!(
+            "{}\nBulk data chunks: {}\nPackage data chunks: {}",
+            entry.file_path,
+            entry.bulkdata.unwrap_or(0),
+            entry.package_data.unwrap_or(0)
+        )
+    } else {
+        format!(
+            "{}\nOffset: {}\nCompressed: {} bytes\nUncompressed: {} bytes",
+            entry.file_path, entry.offset, entry.compressed, entry.uncompressed
+        )
+    }
+}
+
+/// Groups entries by folder below the deepest folder all of them share.
+fn build_tree(entries: &[FileEntry]) -> (Vec<String>, Vec<Folder>) {
+    let dirs = entries
+        .iter()
+        .map(|entry| {
+            let mut parts = entry
+                .file_path
+                .split(['/', '\\'])
+                .filter(|part| !part.is_empty() && *part != "..")
+                .collect::<Vec<_>>();
+            parts.pop();
+            parts
+        })
+        .collect::<Vec<_>>();
+
+    let mut root = dirs.first().cloned().unwrap_or_default();
+    for dir in &dirs {
+        let shared = root
+            .iter()
+            .zip(dir.iter())
+            .take_while(|(a, b)| a == b)
+            .count();
+        root.truncate(shared);
+    }
+
+    let mut grouped: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (idx, dir) in dirs.iter().enumerate() {
+        grouped
+            .entry(dir[root.len()..].join("/"))
+            .or_default()
+            .push(idx);
+    }
+    let folders = grouped
+        .into_iter()
+        .map(|(rel, mut indices)| {
+            indices.sort_by_cached_key(|idx| entries[*idx].file_path.to_lowercase());
+            Folder {
+                rel,
+                entries: indices,
+            }
+        })
+        .collect();
+    (root.into_iter().map(str::to_string).collect(), folders)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{FileTable, file_path_column_width};
+    use super::{AssetConflictInfo, FileEntry, FileTable};
     use eframe::egui;
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+
+    fn table(paths: &[&str]) -> FileTable {
+        let pak = repak::PakBuilder::new()
+            .writer(
+                std::io::Cursor::new(Vec::new()),
+                repak::Version::V11,
+                "../../../".to_string(),
+                None,
+            )
+            .write_index()
+            .unwrap()
+            .into_inner();
+        let reader = repak::PakBuilder::new()
+            .reader(&mut std::io::Cursor::new(pak))
+            .unwrap();
+        let entries = paths
+            .iter()
+            .map(|path| FileEntry {
+                file_path: path.to_string(),
+                pak_path: PathBuf::new(),
+                pak_reader: reader.clone(),
+                compressed: String::new(),
+                uncompressed: String::new(),
+                offset: String::new(),
+                bulkdata: Some(0),
+                package_data: Some(1),
+            })
+            .collect();
+        FileTable::from_entries(entries, true)
+    }
+
+    fn texts(table: &mut FileTable, width: f32) -> Vec<(String, egui::Pos2)> {
+        let ctx = egui::Context::default();
+        egui_extras::install_image_loaders(&ctx);
+        let input = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(width, 600.0),
+            )),
+            ..Default::default()
+        };
+        let mut paint = |ctx: &egui::Context| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                table.table_ui(ui, egui::Color32::RED);
+            });
+        };
+        let _ = ctx.run(input(), &mut paint);
+        ctx.run(input(), paint)
+            .shapes
+            .into_iter()
+            .filter_map(|shape| match shape.shape {
+                egui::Shape::Text(text) => Some((text.galley.text().to_string(), text.pos)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    const PATHS: [&str; 4] = [
+        "/Game/Marvel/Characters/1038/1038304/Meshes/SK_1038_1038304",
+        "/Game/Marvel/Characters/1038/1038304/Materials/MI_1038304_Eyes_01_Inst",
+        "/Game/Marvel/Characters/1038/1038304/Textures/T_1038304_Body_D",
+        "/Game/Marvel/Characters/1038/1038304/Textures/T_1038304_Body_S",
+    ];
 
     #[test]
-    fn narrow_tables_leave_room_for_metadata() {
-        let pak_path = file_path_column_width(720.0, false, 8.0);
-        let utoc_path = file_path_column_width(720.0, true, 8.0);
-
-        assert!(pak_path <= 420.0, "legacy PAK path column is {pak_path}px");
-        assert!(utoc_path <= 500.0, "IoStore path column is {utoc_path}px");
-        assert!(utoc_path > pak_path);
+    fn groups_files_below_the_shared_root() {
+        let table = table(&PATHS);
+        assert_eq!(
+            table.root,
+            ["Game", "Marvel", "Characters", "1038", "1038304"]
+        );
+        let folders = table.folders.iter().map(|f| f.rel.as_str()).collect::<Vec<_>>();
+        assert_eq!(folders, ["Materials", "Meshes", "Textures"]);
     }
 
     #[test]
-    fn file_path_column_recovers_after_narrowing_the_viewport() {
-        let ctx = egui::Context::default();
-        let mut table = FileTable::default();
-        let mut offset_header_position = |width| {
-            let input = || egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(width, 540.0),
-                )),
-                ..Default::default()
-            };
-            let mut paint = |ctx: &egui::Context| {
-                egui::CentralPanel::default().show(ctx, |ui| {
-                    table.table_ui(ui, "Test package");
-                });
-            };
-            let _ = ctx.run(input(), &mut paint);
-            let output = ctx.run(input(), paint);
-            output
-                .shapes
-                .iter()
-                .find_map(|clipped_shape| match &clipped_shape.shape {
-                    egui::Shape::Text(text) if text.galley.job.text == "Offset" => Some(text.pos.x),
-                    _ => None,
-                })
-                .expect("the Offset header is visible")
-        };
+    fn shows_asset_types_and_conflicts_instead_of_chunk_counts() {
+        let mut table = table(&PATHS);
+        table.set_conflicts(HashMap::from([(
+            crate::conflicts::asset_key(PATHS[0]),
+            AssetConflictInfo {
+                wins: false,
+                winner: "Other Mod".into(),
+                others: vec!["Other Mod".into()],
+            },
+        )]));
+        let texts = texts(&mut table, 1_000.0);
+        let has = |label: &str| texts.iter().any(|(text, _)| text == label);
+        for label in [
+            "Asset type",
+            "Conflicts",
+            "Skeletal Mesh",
+            "Material Instance",
+            "Texture",
+            "Lost to Other Mod",
+            "Textures",
+        ] {
+            assert!(has(label), "missing {label}");
+        }
+        assert!(!has("Bulk data") && !has("Package data"));
+    }
 
-        let wide = offset_header_position(1_120.0);
-        let narrow = offset_header_position(720.0);
-        let widened = offset_header_position(1_120.0);
-
-        assert!(wide - narrow >= 300.0, "path column did not shrink");
-        assert!(
-            (wide - widened).abs() <= 1.0,
-            "path column did not grow back: {wide}px → {narrow}px → {widened}px"
-        );
+    #[test]
+    fn collapsed_folders_hide_their_files() {
+        let mut table = table(&PATHS);
+        table.collapsed.insert(2);
+        let texts = texts(&mut table, 1_000.0);
+        assert!(!texts.iter().any(|(text, _)| text == "T_1038304_Body_D"));
+        assert!(texts.iter().any(|(text, _)| text == "SK_1038_1038304"));
     }
 }
+
 #[instrument(skip(ui, entry), fields(file_path = %entry.file_path, is_utoc))]
 fn show_ctx_menu(ui: &mut egui::Ui, entry: &FileEntry, is_utoc: bool) {
     if ui.button("Extract").clicked() {

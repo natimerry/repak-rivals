@@ -2,6 +2,7 @@
 
 extern crate core;
 
+mod conflicts;
 mod file_table;
 mod install_mod;
 mod install_terminal;

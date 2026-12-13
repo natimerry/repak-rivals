@@ -1,13 +1,16 @@
 pub mod install_mod_logic;
 
 use crate::install_mod::install_mod_logic::archives::*;
-use crate::main_ui::setup_custom_style;
+use crate::file_table::{body_size, chip, icon, CONTROL_HEIGHT};
+use crate::main_ui::{setup_custom_style, LibraryPalette};
 use crate::utils::{collect_files, get_current_pak_characteristics};
 use crate::utoc_utils::read_utoc;
 use crate::ICON;
 use eframe::egui;
-use eframe::egui::{Align, Checkbox, ComboBox, Context, Label, TextEdit};
-use egui_extras::{Column, TableBuilder};
+use eframe::egui::{
+    style::Selection, Align, Checkbox, Color32, ComboBox, Context, Label, RichText, Stroke,
+    TextEdit,
+};
 use install_mod_logic::{install_mods_in_viewport, InstallOutcome, InstallResult};
 use repak::utils::AesKey;
 use repak::Compression::Oodle;
@@ -228,140 +231,221 @@ pub(crate) fn render_kawaii_advanced_options(
     }
 }
 
-fn install_mod_row_height(mod_entry: &InstallableMod) -> f32 {
-    if !mod_entry.options_expanded {
-        28.0
-    } else if (mod_entry.is_dir || mod_entry.repak)
-        && mod_entry.kawaii_porter
-        && mod_entry.kawaii_advanced_expanded
-    {
-        970.0
+fn format_label(mod_entry: &InstallableMod) -> &'static str {
+    if mod_entry.is_dir {
+        "Folder"
+    } else if mod_entry.iostore {
+        "IoStore"
     } else {
-        370.0
+        "Pak"
     }
 }
 
-fn render_install_mod_options(ui: &mut egui::Ui, mod_entry: &mut InstallableMod) {
-    let options_label = if mod_entry.options_expanded {
-        "▼ Options"
+/// (text, fill, stroke) colors for the format chip, matching the library's category chips.
+fn format_chip_colors(mod_entry: &InstallableMod) -> (Color32, Color32, Color32) {
+    let (text, fill, stroke) = if mod_entry.is_dir {
+        ((213, 181, 255), (60, 42, 90), (111, 78, 164))
+    } else if mod_entry.iostore {
+        ((160, 203, 255), (31, 56, 88), (54, 105, 168))
     } else {
-        "▶ Options"
+        ((255, 213, 137), (80, 55, 28), (142, 96, 44))
     };
-    if ui
-        .add(egui::Button::new(options_label).frame(false))
-        .clicked()
-    {
-        mod_entry.options_expanded = !mod_entry.options_expanded;
-        return;
-    }
-    if !mod_entry.options_expanded {
-        return;
-    }
+    (
+        Color32::from_rgb(text.0, text.1, text.2),
+        Color32::from_rgb(fill.0, fill.1, fill.2),
+        Color32::from_rgb(stroke.0, stroke.1, stroke.2),
+    )
+}
 
-    ui.indent("install_mod_options", |ui| {
-        ui.spacing_mut().item_spacing.y = 6.0;
-        let repack_controls_enabled = !mod_entry.is_dir;
-        ui.add_enabled(
-            repack_controls_enabled,
-            Checkbox::new(&mut mod_entry.repak, "To repak"),
+/// Titled card that groups related install options.
+fn option_section(
+    ui: &mut egui::Ui,
+    palette: LibraryPalette,
+    title: &str,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) {
+    ui.label(RichText::new(title.to_uppercase()).small().color(palette.muted));
+    ui.add_space(2.0);
+    egui::Frame::NONE
+        .fill(palette.panel)
+        .stroke(Stroke::new(1.0_f32, palette.outline))
+        .corner_radius(6)
+        .inner_margin(egui::Margin::same(12))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 8.0;
+            add_contents(ui);
+        });
+    ui.add_space(14.0);
+}
+
+/// Checkbox with a short explanation underneath, so options don't need hover hunting.
+fn described_checkbox(
+    ui: &mut egui::Ui,
+    palette: LibraryPalette,
+    enabled: bool,
+    value: &mut bool,
+    label: &str,
+    description: &str,
+) -> egui::Response {
+    let response = ui.add_enabled(enabled, Checkbox::new(value, label));
+    let indent = ui.spacing().icon_width + ui.spacing().icon_spacing;
+    ui.horizontal(|ui| {
+        ui.add_space(indent);
+        ui.add(Label::new(RichText::new(description).small().color(palette.muted)).wrap());
+    });
+    response
+}
+
+fn render_install_mod_options(ui: &mut egui::Ui, palette: LibraryPalette, mod_entry: &mut InstallableMod) {
+    option_section(ui, palette, "Install as", |ui| {
+        ui.add(
+            TextEdit::singleline(&mut mod_entry.mod_name)
+                .hint_text("Mod file name")
+                .desired_width(f32::INFINITY),
         );
-        let porter_enabled = mod_entry.is_dir || mod_entry.repak;
-        ui.add_enabled(
+        ui.label(
+            RichText::new("The file name used in your mods folder.")
+                .small()
+                .color(palette.muted),
+        );
+    });
+
+    let porter_enabled = mod_entry.is_dir || mod_entry.repak;
+    option_section(ui, palette, "Processing", |ui| {
+        let repak_description = if mod_entry.is_dir {
+            "Folders are always packed, so this is on."
+        } else {
+            "Unpack and rebuild the mod. Needed for the patches below."
+        };
+        described_checkbox(
+            ui,
+            palette,
+            !mod_entry.is_dir,
+            &mut mod_entry.repak,
+            "To repak",
+            repak_description,
+        );
+        described_checkbox(
+            ui,
+            palette,
             porter_enabled,
-            Checkbox::new(&mut mod_entry.kawaii_porter, "Convert KawaiiPhysics"),
+            &mut mod_entry.kawaii_porter,
+            "Convert KawaiiPhysics",
+            "Port the mod's KawaiiPhysics setup to the current game version.",
         );
-
         if porter_enabled && mod_entry.kawaii_porter {
-            let advanced_label = if mod_entry.kawaii_advanced_expanded {
-                "▼ Advanced KawaiiPhysics"
-            } else {
-                "▶ Advanced KawaiiPhysics"
-            };
-            let advanced_changed = ui
-                .add(egui::Button::new(advanced_label).frame(false))
-                .clicked();
-            if advanced_changed {
-                mod_entry.kawaii_advanced_expanded = !mod_entry.kawaii_advanced_expanded;
-            } else if mod_entry.kawaii_advanced_expanded {
-                ui.indent("kawaii_advanced_options", |ui| {
-                    render_kawaii_advanced_options(ui, &mut mod_entry.kawaii_options);
-                });
-            }
+            ui.indent("kawaii_advanced", |ui| {
+                egui::CollapsingHeader::new("Advanced KawaiiPhysics")
+                    .id_salt(("kawaii_advanced", &mod_entry.mod_path))
+                    .show(ui, |ui| {
+                        render_kawaii_advanced_options(ui, &mut mod_entry.kawaii_options);
+                    });
+            });
         }
-
-        ui.add_enabled(
+        described_checkbox(
+            ui,
+            palette,
             porter_enabled,
-            Checkbox::new(
-                &mut mod_entry.default_hidden_material_patch,
-                "Patch hidden mats",
-            ),
+            &mut mod_entry.default_hidden_material_patch,
+            "Patch hidden mats",
+            "Update which material slots the game hides by default on this skin.",
         );
         if mod_entry.iostore && !mod_entry.is_dir {
             let mut experimental = mod_entry.experimental_fixes
                 && mod_entry.repak
                 && mod_entry.default_hidden_material_patch;
-            ui.checkbox(&mut experimental, "Try experimental fixes")
-                .on_hover_text(
-                    "Enable To repak and Patch hidden mats for this mod, then try to repair \
-                     mesh slots, broken material links and moved textures.",
-                );
+            described_checkbox(
+                ui,
+                palette,
+                true,
+                &mut experimental,
+                "Try experimental fixes",
+                "Also turns on To repak and Patch hidden mats, then tries to repair mesh \
+                 slots, broken material links and moved textures.",
+            );
             mod_entry.set_experimental_fixes(experimental);
         }
-        // The game no longer loads obfuscated/encrypted/stripped mods, so these
-        // options are permanently disabled and forced off.
-        mod_entry.obfuscated = false;
-        mod_entry.encrypted = false;
-        mod_entry.strip_audio = false;
-        const DISABLED_HINT: &str =
-            "Disabled: the game no longer loads encrypted, obfuscated or stripped mods.";
-        ui.add_enabled(false, Checkbox::new(&mut mod_entry.obfuscated, "Obfuscate"))
-            .on_disabled_hover_text(DISABLED_HINT);
-        ui.add_enabled(false, Checkbox::new(&mut mod_entry.encrypted, "Encrypt"))
-            .on_disabled_hover_text(DISABLED_HINT);
-        ui.add_enabled(
-            false,
-            Checkbox::new(&mut mod_entry.strip_audio, "Strip audio mod"),
-        )
-        .on_disabled_hover_text(DISABLED_HINT);
-        let unnamed = mod_entry
-            .reader
-            .as_ref()
-            .map_or(0, |reader| reader.unresolved_path_hashes().len());
-        if unnamed > 0 {
-            ui.colored_label(
-                egui::Color32::YELLOW,
-                format!(
-                    "{unnamed} stripped entries could not be named from the game files; \
-                     this pak will be installed as-is."
-                ),
+    });
+
+    option_section(ui, palette, "Pak settings", |ui| {
+        if !porter_enabled {
+            ui.label(
+                RichText::new("Only used when the mod is repacked.")
+                    .small()
+                    .color(palette.muted),
             );
         }
-
-        ui.add_enabled(
-            porter_enabled,
-            TextEdit::singleline(&mut mod_entry.mount_point)
-                .hint_text("Enter mount point...")
-                .desired_width(300.0),
-        );
-        ui.add_enabled(
-            porter_enabled,
-            TextEdit::singleline(&mut mod_entry.path_hash_seed)
-                .hint_text("Enter path hash seed...")
-                .desired_width(300.0),
-        );
         ui.add_enabled_ui(porter_enabled, |ui| {
-            ComboBox::new("comp_level", "Compression")
-                .width(180.0)
-                .selected_text(format!("{:?}", mod_entry.compression))
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut mod_entry.compression, Compression::Zlib, "Zlib");
-                    ui.selectable_value(&mut mod_entry.compression, Compression::Gzip, "Gzip");
-                    ui.selectable_value(&mut mod_entry.compression, Compression::Oodle, "Oodle");
-                    ui.selectable_value(&mut mod_entry.compression, Compression::Zstd, "Zstd");
-                    ui.selectable_value(&mut mod_entry.compression, Compression::LZ4, "LZ4");
+            egui::Grid::new(("pak_settings", &mod_entry.mod_path))
+                .num_columns(2)
+                .spacing(egui::vec2(16.0, 8.0))
+                .show(ui, |ui| {
+                    ui.label(RichText::new("Mount point").color(palette.muted));
+                    ui.add(
+                        TextEdit::singleline(&mut mod_entry.mount_point)
+                            .hint_text("../../../")
+                            .desired_width(280.0),
+                    );
+                    ui.end_row();
+                    ui.label(RichText::new("Path hash seed").color(palette.muted));
+                    ui.add(
+                        TextEdit::singleline(&mut mod_entry.path_hash_seed)
+                            .hint_text("00000000")
+                            .desired_width(280.0),
+                    );
+                    ui.end_row();
+                    ui.label(RichText::new("Compression").color(palette.muted));
+                    ComboBox::from_id_salt(("comp_level", &mod_entry.mod_path))
+                        .width(280.0)
+                        .selected_text(format!("{:?}", mod_entry.compression))
+                        .show_ui(ui, |ui| {
+                            for (value, label) in [
+                                (Compression::Zlib, "Zlib"),
+                                (Compression::Gzip, "Gzip"),
+                                (Compression::Oodle, "Oodle"),
+                                (Compression::Zstd, "Zstd"),
+                                (Compression::LZ4, "LZ4"),
+                            ] {
+                                ui.selectable_value(&mut mod_entry.compression, value, label);
+                            }
+                        });
+                    ui.end_row();
                 });
         });
     });
+
+    // The game no longer loads obfuscated/encrypted/stripped mods, so these options are
+    // permanently disabled and forced off.
+    mod_entry.obfuscated = false;
+    mod_entry.encrypted = false;
+    mod_entry.strip_audio = false;
+    ui.label(
+        RichText::new(
+            "Obfuscate, Encrypt and Strip audio are unavailable: the game no longer loads \
+             encrypted, obfuscated or stripped mods.",
+        )
+        .small()
+        .color(palette.muted),
+    );
+
+    let unnamed = mod_entry
+        .reader
+        .as_ref()
+        .map_or(0, |reader| reader.unresolved_path_hashes().len());
+    if unnamed > 0 {
+        ui.add_space(8.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.add(icon(egui::include_image!("../icons/warning.svg"), palette.accent));
+            ui.label(
+                RichText::new(format!(
+                    "{unnamed} stripped entries could not be named from the game files; \
+                     this pak will be installed as-is."
+                ))
+                .color(palette.accent),
+            );
+        });
+    }
 }
 
 fn install_needs_to_legacy_console(mods: &[InstallableMod]) -> bool {
@@ -376,12 +460,9 @@ pub struct InstallableMod {
     pub repak: bool,
     pub kawaii_porter: bool,
     pub kawaii_options: KawaiiPhysicsAdvancedOptions,
-    pub options_expanded: bool,
-    pub kawaii_advanced_expanded: bool,
     pub default_hidden_material_patch: bool,
     pub experimental_fixes: bool,
     pub is_dir: bool,
-    pub editing: bool,
     pub path_hash_seed: String,
     pub mount_point: String,
     pub compression: Compression,
@@ -429,12 +510,9 @@ impl Default for InstallableMod {
             repak: false,
             kawaii_porter: true,
             kawaii_options: KawaiiPhysicsAdvancedOptions::default(),
-            options_expanded: false,
-            kawaii_advanced_expanded: false,
             default_hidden_material_patch: true,
             experimental_fixes: false,
             is_dir: false,
-            editing: false,
             path_hash_seed: "".to_string(),
             mount_point: "".to_string(),
             compression: Default::default(),
@@ -509,6 +587,8 @@ pub struct ModInstallRequest {
     chunkdir: Option<PathBuf>,
     kawaii_physics_usmap: Option<PathBuf>,
     show_terminal_progress: bool,
+    /// Mod whose options are shown in the detail pane.
+    selected: usize,
 }
 impl ModInstallRequest {
     #[instrument(skip(mods), fields(mod_count = mods.len(), mod_directory = ?mod_directory))]
@@ -531,6 +611,7 @@ impl ModInstallRequest {
             chunkdir,
             kawaii_physics_usmap,
             show_terminal_progress: false,
+            selected: 0,
         }
     }
 
@@ -671,8 +752,8 @@ impl ModInstallRequest {
         let viewport_options = egui::ViewportBuilder::default()
             .with_title("Install mods")
             .with_icon(ICON.clone())
-            .with_inner_size([1280.0, 800.0])
-            .with_min_inner_size([1000.0, 500.0])
+            .with_inner_size([1180.0, 760.0])
+            .with_min_inner_size([900.0, 520.0])
             .with_always_on_top();
 
         Context::show_viewport_immediate(
@@ -696,180 +777,340 @@ impl ModInstallRequest {
                 }
 
                 setup_custom_style(ctx, pink_theme);
+                let palette = LibraryPalette::new(pink_theme);
+                let panel_frame = |fill, margin: egui::Margin| {
+                    egui::Frame::side_top_panel(&ctx.style())
+                        .fill(fill)
+                        .stroke(Stroke::new(1.0_f32, palette.outline))
+                        .inner_margin(margin)
+                };
+                let bone_text = |ui: &mut egui::Ui| {
+                    if !pink_theme {
+                        ui.visuals_mut().override_text_color = Some(LibraryPalette::BONE);
+                    }
+                };
+
                 egui::TopBottomPanel::bottom("install_mod_bottom_panel")
-                    .min_height(50.0)
+                    .frame(panel_frame(palette.panel, egui::Margin::symmetric(20, 12)))
                     .show(ctx, |ui| {
-                        ui.horizontal(|ui| match &self.state {
-                            InstallState::Ready => {
-                                let can_install =
-                                    self.mods.iter().any(|mod_entry| mod_entry.enabled);
-                                let install_button = egui::Button::new("Install mods")
-                                    .fill(ui.visuals().selection.bg_fill);
-                                let install = ui.add_enabled(can_install, install_button);
-                                if ui.button("Cancel").clicked() {
-                                    *show_callback = false;
-                                } else if install.clicked() {
-                                    self.start_install(ctx);
-                                }
-                            }
-                            InstallState::Running(_) => {
-                                let stopping = self.stop_thread.load(SeqCst);
-                                if ui
-                                    .add_enabled(
-                                        !stopping,
-                                        egui::Button::new("Stop after current mod"),
-                                    )
-                                    .clicked()
-                                {
-                                    self.request_stop();
-                                }
-                                if self.stop_thread.load(SeqCst) {
-                                    ui.label("Stopping after the current mod…");
-                                }
-                            }
-                            InstallState::Finished(_) => {
-                                if ui.button("Close").clicked() {
-                                    *show_callback = false;
+                        bone_text(ui);
+                        self.footer_ui(ui, ctx, palette, show_callback);
+                    });
+
+                if matches!(self.state, InstallState::Finished(_)) {
+                    egui::CentralPanel::default()
+                        .frame(panel_frame(palette.surface, egui::Margin::same(24)))
+                        .show(ctx, |ui| {
+                            bone_text(ui);
+                            match &self.state {
+                                InstallState::Finished(Ok(results)) => install_results_ui(ui, results),
+                                _ => {
+                                    ui.heading("Install interrupted");
+                                    ui.label("The install stopped unexpectedly. Check the mod folder before trying again.");
                                 }
                             }
                         });
+                    return;
+                }
 
-                        if self.is_installing() {
-                            let completed_units =
-                                (self.progress.load(SeqCst).max(0) as usize).min(self.total_units);
-                            let fraction = completed_units as f32 / self.total_units as f32;
-                            ui.add(
-                                egui::ProgressBar::new(fraction)
-                                    .text("Installing mods…")
-                                    .animate(true),
-                            );
-                        }
+                let editable = !self.is_installing();
+                egui::SidePanel::left("install_mod_list")
+                    .default_width(420.0)
+                    .width_range(320.0..=560.0)
+                    .frame(panel_frame(palette.panel, egui::Margin::symmetric(20, 18)))
+                    .show(ctx, |ui| {
+                        bone_text(ui);
+                        ui.add_enabled_ui(editable, |ui| self.mod_list_ui(ui, palette));
                     });
-
-                egui::CentralPanel::default().show(ctx, |ui| match &self.state {
-                    InstallState::Finished(Ok(results)) => {
-                        install_results_ui(ui, results);
-                    }
-                    InstallState::Finished(Err(())) => {
-                        ui.heading("Install interrupted");
-                        ui.label("The install stopped unexpectedly. Check the mod folder before trying again.");
-                    }
-                    _ => {
-                        ui.label("Mods to install");
-                        ui.separator();
-                        let editable = !self.is_installing();
-                        ui.add_enabled_ui(editable, |ui| self.table_ui(ui));
-                    }
-                });
+                egui::CentralPanel::default()
+                    .frame(panel_frame(palette.surface, egui::Margin::symmetric(24, 18)))
+                    .show(ctx, |ui| {
+                        bone_text(ui);
+                        ui.add_enabled_ui(editable, |ui| self.selected_mod_ui(ui, palette));
+                    });
             },
         );
     }
 
-    fn table_ui(&mut self, ui: &mut egui::Ui) {
-        let available_height = ui.available_height();
+    fn enabled_count(&self) -> usize {
+        self.mods.iter().filter(|mod_entry| mod_entry.enabled).count()
+    }
 
-        let table = TableBuilder::new(ui)
-            .striped(true)
-            .resizable(true)
-            .auto_shrink([false, false])
-            .cell_layout(egui::Layout::top_down(egui::Align::LEFT))
-            .column(Column::exact(70.0))
-            .column(Column::exact(44.0))
-            .column(Column::remainder().at_least(220.0).clip(true)) // mod name
-            .column(Column::initial(110.0).at_least(90.0)) // Character
-            .column(Column::initial(90.0).at_least(75.0)) // type
-            .column(Column::initial(460.0).at_least(420.0)) // options
-            .min_scrolled_height(0.0)
-            .max_scroll_height(available_height);
-
-        table
-            .header(20., |mut header| {
-                header.col(|ui| {
-                    ui.label("Enabled");
-                });
-
-                header.col(|ui| {
-                    ui.label("Row");
-                });
-
-                header.col(|ui| {
-                    ui.label("Name");
-                });
-
-                header.col(|ui| {
-                    ui.label("Category");
-                });
-
-                header.col(|ui| {
-                    ui.label("Mod type");
-                });
-                header.col(|ui| {
-                    ui.label("Options");
-                });
-            })
-            .body(|mut body| {
-                for (rowidx, mods) in self.mods.iter_mut().enumerate() {
-                    let row_height = install_mod_row_height(mods);
-                    body.row(row_height, |mut row| {
-                        row.col(|ui| {
-                            ui.add(Checkbox::new(&mut mods.enabled, ""));
-                        });
-
-                        row.col(|ui| {
-                            ui.add(Label::new(format!("{})", rowidx + 1)).halign(Align::RIGHT));
-                        });
-                        // name field
-                        row.col(|ui| {
-                            ui.horizontal(|ui| {
-                                if mods.editing {
-                                    ui.set_width(ui.available_width() * 0.8); // padding for edit
-                                    let text_edit = ui.add(
-                                        egui::TextEdit::singleline(&mut mods.mod_name)
-                                            .clip_text(true),
-                                    );
-                                    if text_edit.lost_focus()
-                                        || ui.input(|i| i.key_pressed(egui::Key::Enter))
-                                    {
-                                        mods.editing = false;
-                                    }
-                                } else {
-                                    ui.add(
-                                        Label::new(&mods.mod_name).halign(Align::LEFT).truncate(),
-                                    );
-                                }
-                                // align button right
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        if ui.button(if mods.editing { "✔" } else { "✏" }).clicked()
-                                        {
-                                            mods.editing = !mods.editing;
-                                        }
-                                    },
-                                );
-                            });
-                        });
-                        row.col(|ui| {
-                            ui.label(&mods.mod_type);
-                        });
-                        row.col(|ui| {
-                            let label = if mods.is_dir {
-                                "Directory"
-                            } else if mods.iostore {
-                                "Iostore"
-                            } else {
-                                "Pakfile"
-                            };
-                            ui.label(label);
-                        });
-                        row.col(|ui| {
-                            let options_id = mods.mod_path.clone();
-                            ui.push_id(options_id, |ui| {
-                                render_install_mod_options(ui, mods);
-                            });
-                        });
-                    })
+    fn footer_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        palette: LibraryPalette,
+        show_callback: &mut bool,
+    ) {
+        ui.spacing_mut().button_padding = egui::vec2(14.0, 6.0);
+        ui.spacing_mut().icon_spacing = 8.0;
+        let outlined = |text: &str| {
+            egui::Button::new(text)
+                .fill(Color32::TRANSPARENT)
+                .stroke(Stroke::new(1.0_f32, palette.selected_outline))
+                .corner_radius(5)
+                .min_size(egui::vec2(0.0, CONTROL_HEIGHT))
+        };
+        ui.horizontal(|ui| {
+            ui.set_min_height(CONTROL_HEIGHT);
+            match &self.state {
+                InstallState::Ready => {
+                    let count = self.enabled_count();
+                    match self.missing_kawaii_mapping_error() {
+                        Some(message) => {
+                            ui.add(icon(egui::include_image!("../icons/warning.svg"), palette.accent));
+                            ui.label(RichText::new(message).color(palette.accent));
+                        }
+                        None => {
+                            ui.label(
+                                RichText::new(format!("{count} of {} selected", self.mods.len()))
+                                    .color(palette.muted),
+                            );
+                        }
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                        let label = format!("Install {count} mod{}", if count == 1 { "" } else { "s" });
+                        let install = egui::Button::image_and_text(
+                            icon(egui::include_image!("../icons/arrow-to-tray.svg"), LibraryPalette::INK),
+                            RichText::new(label).strong().color(LibraryPalette::INK),
+                        )
+                        .fill(LibraryPalette::RIVAL_RED)
+                        .stroke(Stroke::NONE)
+                        .corner_radius(5)
+                        .min_size(egui::vec2(0.0, CONTROL_HEIGHT));
+                        let install = ui
+                            .add_enabled(count > 0, install)
+                            .on_disabled_hover_text("Select at least one mod to install.");
+                        if ui.add(outlined("Cancel")).clicked() {
+                            *show_callback = false;
+                        } else if install.clicked() {
+                            self.start_install(ctx);
+                        }
+                    });
                 }
+                InstallState::Running(_) => {
+                    let stopping = self.stop_thread.load(SeqCst);
+                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                        let stop_label = if stopping { "Stopping…" } else { "Stop after current mod" };
+                        if ui.add_enabled(!stopping, outlined(stop_label)).clicked() {
+                            self.request_stop();
+                        }
+                        let completed_units =
+                            (self.progress.load(SeqCst).max(0) as usize).min(self.total_units);
+                        let fraction = completed_units as f32 / self.total_units.max(1) as f32;
+                        ui.add(
+                            egui::ProgressBar::new(fraction)
+                                .desired_width(ui.available_width())
+                                .desired_height(CONTROL_HEIGHT - 8.0)
+                                .fill(palette.accent)
+                                .corner_radius(4)
+                                .text(
+                                    RichText::new(format!(
+                                        "Installing {} mods… {:.0}%",
+                                        self.enabled_count(),
+                                        fraction * 100.0
+                                    ))
+                                    .color(LibraryPalette::BONE),
+                                )
+                                .animate(true),
+                        );
+                    });
+                }
+                InstallState::Finished(_) => {
+                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                        if ui.add(outlined("Close")).clicked() {
+                            *show_callback = false;
+                        }
+                    });
+                }
+            }
+        });
+    }
+
+    fn mod_list_ui(&mut self, ui: &mut egui::Ui, palette: LibraryPalette) {
+        ui.label(RichText::new("Install mods").size(body_size(ui) + 13.0).strong());
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 18.0;
+            ui.label(RichText::new(format!("{} mods", self.mods.len())).color(palette.muted));
+            ui.label(RichText::new(format!("{} selected", self.enabled_count())).color(palette.muted));
+            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                let all_enabled = self.mods.iter().all(|mod_entry| mod_entry.enabled);
+                let (label, value) = if all_enabled {
+                    ("Select none", false)
+                } else {
+                    ("Select all", true)
+                };
+                if ui
+                    .add(egui::Button::new(RichText::new(label).color(palette.accent)).frame(false))
+                    .clicked()
+                {
+                    for mod_entry in &mut self.mods {
+                        mod_entry.enabled = value;
+                    }
+                }
+            });
+        });
+        ui.add_space(12.0);
+
+        let content_width = (ui.available_width() - ui.spacing().scroll.allocated_width()).max(0.0);
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.set_width(content_width);
+                for idx in 0..self.mods.len() {
+                    let is_selected = self.selected == idx;
+                    let mod_entry = &mut self.mods[idx];
+                    let (chip_text, chip_fill, chip_stroke) = format_chip_colors(mod_entry);
+                    let mut checkbox_rect = egui::Rect::NOTHING;
+                    let card = egui::Frame::NONE
+                        .fill(if is_selected { palette.selected } else { palette.surface })
+                        .stroke(Stroke::new(
+                            1.0_f32,
+                            if is_selected { palette.selected_outline } else { palette.outline },
+                        ))
+                        .corner_radius(4)
+                        .inner_margin(egui::Margin::symmetric(8, 6))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                checkbox_rect = ui
+                                    .add(Checkbox::without_text(&mut mod_entry.enabled))
+                                    .on_hover_text("Install this mod")
+                                    .rect;
+                                ui.vertical(|ui| {
+                                    let name = RichText::new(&mod_entry.mod_name)
+                                        .strong()
+                                        .size(body_size(ui) + 2.0);
+                                    let name = if mod_entry.enabled {
+                                        name
+                                    } else {
+                                        name.color(palette.muted)
+                                    };
+                                    ui.add(Label::new(name).truncate().selectable(false));
+                                    ui.horizontal(|ui| {
+                                        chip(ui, format_label(mod_entry), chip_text, chip_fill, chip_stroke);
+                                        if !mod_entry.mod_type.is_empty() {
+                                            ui.add(
+                                                Label::new(
+                                                    RichText::new(&mod_entry.mod_type)
+                                                        .small()
+                                                        .color(palette.muted),
+                                                )
+                                                .truncate()
+                                                .selectable(false),
+                                            );
+                                        }
+                                    });
+                                });
+                            });
+                        });
+
+                    let rect = card.response.rect;
+                    let clickable = egui::Rect::from_min_max(
+                        egui::pos2(checkbox_rect.right() + 4.0, rect.top()),
+                        rect.max,
+                    );
+                    let response = ui
+                        .interact(clickable, ui.id().with(("install_card", idx)), egui::Sense::click())
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text(mod_entry.mod_path.display().to_string());
+                    if response.clicked() {
+                        self.selected = idx;
+                    }
+                    if is_selected {
+                        let corner = rect.left_top();
+                        ui.painter().add(egui::Shape::convex_polygon(
+                            vec![corner, corner + egui::vec2(12.0, 0.0), corner + egui::vec2(0.0, 12.0)],
+                            palette.accent,
+                            Stroke::NONE,
+                        ));
+                    }
+                    ui.add_space(4.0);
+                }
+            });
+    }
+
+    fn selected_mod_ui(&mut self, ui: &mut egui::Ui, palette: LibraryPalette) {
+        let Some(mod_entry) = self.mods.get_mut(self.selected) else {
+            ui.weak("No mods to install.");
+            return;
+        };
+        let (chip_text, chip_fill, chip_stroke) = format_chip_colors(mod_entry);
+
+        ui.with_layout(egui::Layout::left_to_right(Align::Min), |ui| {
+            ui.allocate_ui_with_layout(
+                egui::vec2((ui.available_width() - 200.0).max(160.0), 0.0),
+                egui::Layout::top_down(Align::Min),
+                |ui| {
+                    ui.add(
+                        Label::new(
+                            RichText::new(&mod_entry.mod_name)
+                                .size(body_size(ui) + 11.0)
+                                .strong(),
+                        )
+                        .truncate(),
+                    );
+                    ui.horizontal(|ui| {
+                        chip(ui, format_label(mod_entry), chip_text, chip_fill, chip_stroke);
+                        if !mod_entry.mod_type.is_empty() {
+                            ui.add(
+                                Label::new(RichText::new(&mod_entry.mod_type).color(palette.muted))
+                                    .truncate(),
+                            );
+                        }
+                    });
+                    // Trim from the left: the file name at the end is the useful part.
+                    let full_path = mod_entry.mod_path.display().to_string();
+                    let chars = full_path.chars().count();
+                    let shown_path = if chars > 72 {
+                        format!("…{}", full_path.chars().skip(chars - 71).collect::<String>())
+                    } else {
+                        full_path
+                    };
+                    ui.add(
+                        Label::new(
+                            RichText::new(shown_path)
+                                .monospace()
+                                .size(body_size(ui) - 1.0)
+                                .color(palette.muted),
+                        )
+                        .truncate(),
+                    )
+                    .on_hover_text(mod_entry.mod_path.display().to_string());
+                },
+            );
+            ui.allocate_ui_with_layout(
+                egui::vec2(ui.available_width(), CONTROL_HEIGHT),
+                egui::Layout::right_to_left(Align::Center),
+                |ui| {
+                    ui.scope(|ui| {
+                        ui.visuals_mut().selection = Selection {
+                            bg_fill: LibraryPalette::RIVAL_RED,
+                            stroke: Stroke::new(1.0_f32, LibraryPalette::BONE),
+                        };
+                        crate::ios_widget::labeled_toggle_ui(
+                            ui,
+                            &mut mod_entry.enabled,
+                            "Install this mod",
+                            Some(LibraryPalette::BONE),
+                        );
+                    });
+                    ui.label(RichText::new("Install").color(palette.muted));
+                },
+            );
+        });
+        ui.add_space(16.0);
+
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.set_max_width(720.0);
+                let options_id = ("install_options", mod_entry.mod_path.clone());
+                ui.push_id(options_id, |ui| {
+                    render_install_mod_options(ui, palette, mod_entry);
+                });
             });
     }
 }
@@ -1003,7 +1244,6 @@ fn find_mods_from_archive(
                     total_files: len,
                     iostore,
                     is_archived: false,
-                    editing: false,
                     compression: Oodle,
                     extracted_archive_dir: Some(archive_dir.clone()),
                     ..Default::default()
@@ -1195,9 +1435,10 @@ pub fn map_dropped_file_to_mods(dropped_files: &[egui::DroppedFile]) -> Vec<Inst
 #[cfg(test)]
 mod tests {
     use super::{
-        egui, install_mod_row_height, install_results_ui, is_unsupported_companion_entry,
-        InstallOutcome, InstallResult, InstallableMod, KawaiiPhysicsAdvancedOptions,
+        egui, install_results_ui, is_unsupported_companion_entry, InstallOutcome, InstallResult,
+        InstallableMod, KawaiiPhysicsAdvancedOptions, LibraryPalette, ModInstallRequest,
     };
+    use std::path::PathBuf;
 
     #[test]
     fn mixed_install_results_show_successes_and_the_failure_reason() {
@@ -1245,17 +1486,37 @@ mod tests {
     }
 
     #[test]
-    fn expanded_install_options_reserve_their_table_height() {
-        let mut mod_entry = InstallableMod::default();
-        let collapsed = install_mod_row_height(&mod_entry);
-        mod_entry.options_expanded = true;
-        mod_entry.is_dir = true;
-        let options = install_mod_row_height(&mod_entry);
-        mod_entry.kawaii_advanced_expanded = true;
-        let advanced = install_mod_row_height(&mod_entry);
-
-        assert!(options > collapsed);
-        assert!(advanced > options);
+    fn install_dialog_lists_mods_and_shows_the_selected_mods_options() {
+        let mods = ["First mod", "Second mod"]
+            .into_iter()
+            .map(|name| InstallableMod {
+                mod_name: name.into(),
+                mod_path: PathBuf::from(format!("{name}.pak")),
+                iostore: true,
+                ..Default::default()
+            })
+            .collect();
+        let mut request = ModInstallRequest::new(mods, PathBuf::new(), &None, &None);
+        request.selected = 1;
+        let palette = LibraryPalette::new(false);
+        let output = egui::Context::default().run(egui::RawInput::default(), |ctx| {
+            egui::SidePanel::left("list").show(ctx, |ui| request.mod_list_ui(ui, palette));
+            egui::CentralPanel::default().show(ctx, |ui| request.selected_mod_ui(ui, palette));
+        });
+        let texts = output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) => Some(text.galley.text().to_string()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        for expected in ["First mod", "Second mod", "2 selected", "IoStore", "PROCESSING"] {
+            assert!(texts.iter().any(|text| text == expected), "missing {expected}");
+        }
+        // Card, detail title and the "Install as" field: only the selected mod gets the last two.
+        assert_eq!(texts.iter().filter(|text| *text == "Second mod").count(), 3);
+        assert_eq!(texts.iter().filter(|text| *text == "First mod").count(), 1);
     }
 
     #[test]
