@@ -1,0 +1,27 @@
+:root {
+  --rr-rival-red: #DE584F;
+  --rr-fold-red: #952F2D;
+  --rr-ink: #101010;
+  --rr-panel: #181818;
+  --rr-hud-line: #42423F;
+  --rr-bone: #FDF2E6;
+  --rr-font-display: 'Montserrat', 'Arial Black', sans-serif;
+  --rr-font-ui: 'Inter', system-ui, sans-serif;
+  --rr-font-mono: 'JetBrains Mono', ui-monospace, monospace;
+  --rr-chamfer: 45deg;
+  --rr-drive: 55.5deg;
+  --rr-cut: 12px; /* panel corner cut */
+}
+
+/* Chamfered panel: TR + BL cut, matching the mark's bowl */
+.rr-panel {
+  background: var(--rr-panel);
+  clip-path: polygon(0 0, calc(100% - var(--rr-cut)) 0, 100% var(--rr-cut), 100% 100%, var(--rr-cut) 100%, 0 calc(100% - var(--rr-cut)));
+}
+/* Headings only. The wordmark is artwork — use the SVG, never live text. */
+.rr-display {
+  font-family: var(--rr-font-display);
+  font-weight: 800;
+  text-transform: uppercase;
+  letter-spacing: 0;
+}
