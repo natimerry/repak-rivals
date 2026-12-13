@@ -3715,6 +3715,25 @@ let create_button = Button::new(RichText::new("Create").color(Color32::WHITE))
                     .with_strip_audio_default(self.strip_audio_mods));
                 }
                 ui.separator();
+                let enabled = self.pak_files.iter().filter(|entry| entry.enabled).count();
+                let disabled = self.pak_files.len() - enabled;
+                if ui
+                    .add_enabled(disabled > 0, Button::new(format!("Enable all mods ({disabled})")))
+                    .on_disabled_hover_text("Every mod is already enabled.")
+                    .clicked()
+                {
+                    ui.close_menu();
+                    self.set_all_mods_enabled(true);
+                }
+                if ui
+                    .add_enabled(enabled > 0, Button::new(format!("Disable all mods ({enabled})")))
+                    .on_disabled_hover_text("Every mod is already disabled.")
+                    .clicked()
+                {
+                    ui.close_menu();
+                    self.set_all_mods_enabled(false);
+                }
+                ui.separator();
                 if ui.button("Select Mapping file").clicked() {
                     ui.close_menu();
                     if let Some(path) = FileDialog::new()
@@ -4102,6 +4121,38 @@ let create_button = Button::new(RichText::new("Create").color(Color32::WHITE))
         Ok(())
     }
 
+    /// Enables or disables every mod, reporting all failures in one dialog instead of one
+    /// per mod like the single toggle does.
+    fn set_all_mods_enabled(&mut self, enable: bool) {
+        let (renamed, failures) = set_mod_files_enabled(&mut self.pak_files, enable);
+        info!(enable, changed = renamed.len(), failed = failures.len(), "Bulk toggled mods");
+        for (old_path, new_path) in &renamed {
+            self.update_tag_path(old_path, new_path);
+        }
+        if let Err(e) = self.save_state() {
+            warn!(error = %e, "Failed to save tag paths after bulk toggle");
+        }
+        if let Some(idx) = self.current_pak_file_idx {
+            self.select_mod(idx);
+        }
+        self.rebuild_conflict_index();
+        if !failures.is_empty() {
+            rfd::MessageDialog::new()
+                .set_buttons(MessageButtons::Ok)
+                .set_level(rfd::MessageLevel::Warning)
+                .set_title(if enable {
+                    "Some mods could not be enabled"
+                } else {
+                    "Some mods could not be disabled"
+                })
+                .set_description(format!(
+                    "Make sure the game is not running.\n\n{}",
+                    failures.join("\n")
+                ))
+                .show();
+        }
+    }
+
     #[instrument(skip(current_path), fields(enable_mod, source_ext = %current_path.extension().and_then(|ext| ext.to_str()).unwrap_or("<none>")))]
     fn toggle_mod_file(current_path: &PathBuf, enable_mod: bool) -> Option<PathBuf> {
         let destination_path = if enable_mod {
@@ -4440,6 +4491,33 @@ fn files_for_metadata(pak_path: &Path, is_iostore: bool) -> Result<(Vec<String>,
     let pak =
         crate::pak_names::open_pak(pak_path).map_err(|e| format!("Failed to read mod: {e}"))?;
     Ok((pak.files(), !pak.has_full_directory_index()))
+}
+
+/// Renames every mod not already in the wanted state. Returns the (old, new) paths that
+/// changed and a message per mod that couldn't be renamed.
+fn set_mod_files_enabled(
+    entries: &mut [ModEntry],
+    enable: bool,
+) -> (Vec<(PathBuf, PathBuf)>, Vec<String>) {
+    let mut renamed = Vec::new();
+    let mut failures = Vec::new();
+    for entry in entries.iter_mut().filter(|entry| entry.enabled != enable) {
+        let destination = entry
+            .path
+            .with_extension(if enable { "pak" } else { "bak_repak" });
+        match fs::rename(&entry.path, &destination) {
+            Ok(()) => {
+                renamed.push((entry.path.clone(), destination.clone()));
+                entry.path = destination;
+                entry.enabled = enable;
+            }
+            Err(e) => {
+                warn!(error = %e, file = %entry.path.display(), "Bulk toggle failed");
+                failures.push(format!("{}: {e}", mod_display_name(&entry.path)));
+            }
+        }
+    }
+    (renamed, failures)
 }
 
 fn list_mod_assets(pak_path: &Path, is_iostore: bool) -> Result<Vec<String>, String> {
@@ -4869,6 +4947,49 @@ mod tests {
             }),
             "enabled toggle track should be red and fully visible"
         );
+    }
+
+    #[test]
+    fn bulk_toggle_renames_only_mods_in_the_other_state() {
+        let folder = tempfile::tempdir().unwrap();
+        let entry = |name: &str, enabled| {
+            let path = folder.path().join(name);
+            std::fs::write(&path, b"").unwrap();
+            ModEntry {
+                path,
+                enabled,
+                is_iostore: true,
+                signature: ModFileSignature {
+                    size: 0,
+                    modified_secs: 0,
+                },
+                category: String::new(),
+                characteristic: String::new(),
+                obfuscated: String::new(),
+                encrypted: false,
+                outside_characters: false,
+                stripped: false,
+                metadata_pending: false,
+                file_count: None,
+            }
+        };
+        let mut entries = vec![entry("On_P.pak", true), entry("Off_P.bak_repak", false)];
+
+        let (renamed, failures) = super::set_mod_files_enabled(&mut entries, false);
+        assert!(failures.is_empty());
+        assert_eq!(renamed.len(), 1);
+        assert!(folder.path().join("On_P.bak_repak").exists());
+        assert!(entries.iter().all(|entry| !entry.enabled));
+
+        let (renamed, _) = super::set_mod_files_enabled(&mut entries, true);
+        assert_eq!(renamed.len(), 2);
+        assert!(folder.path().join("On_P.pak").exists());
+        assert!(folder.path().join("Off_P.pak").exists());
+        // A missing file is reported instead of aborting the rest.
+        std::fs::remove_file(folder.path().join("On_P.pak")).unwrap();
+        let (_, failures) = super::set_mod_files_enabled(&mut entries, false);
+        assert_eq!(failures.len(), 1);
+        assert!(folder.path().join("Off_P.bak_repak").exists());
     }
 
     #[test]

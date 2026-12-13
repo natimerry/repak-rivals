@@ -1,5 +1,30 @@
 # Changelog
 
+## Version 4.1.1
+
+4.1.0 was tagged but never released because the Windows build failed. This release includes everything planned for it.
+
+### Redesigned mod manager
+- New toolbar: menus, the mod folder (click `~mods ›` to change or open it), `Install mods` and `Launch game` on one row.
+- The selected mod gets a header with its name, character and skin, file name, an `Extract` button and a `⋯` menu with the right-click actions. `Files` and `Details` tabs replace the details box under the mod list.
+- The file list is a collapsible folder tree with a copyable breadcrumb and a `Find file` search.
+- Mod search and the category and tag filters moved into one search box and a filter menu.
+
+### Conflict detection
+- Shows when two enabled mods replace the same asset. The `Files` tab has `Asset type` and `Conflicts` columns instead of bulk/package data counts. Each conflict says whether this mod's version is used or which mod overrides it.
+- Mods that share assets get a conflict chip in the mod list. Hover it to see the other mods. The `Details` tab summarises how many assets the mod wins and loses.
+- Filter the list to `Only mods with conflicts`.
+- The winner follows the game's load order: `_P` mods load after plain paks, then the name that sorts last alphabetically wins.
+
+### Install dialog
+- Mods to install are listed as cards. Click one to see its options in grouped sections, each with a short explanation, instead of expanding rows in a wide table.
+- The footer shows how many mods are selected, warns about a missing mapping file before you click `Install`, and shows a progress bar with a percentage while installing.
+
+### Other changes
+- Add `File -> Enable all mods` and `File -> Disable all mods`.
+- When the mod folder isn't inside the game's `Paks` folder, the right-click menu now explains why the repair and conversion tools are unavailable instead of hiding them.
+- Fix the Windows release build of `retoc-rivals-cli`.
+
 ## Version 4.0.0
 
 ### Mod library and installation
