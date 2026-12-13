@@ -80,6 +80,7 @@ pub fn fix_kawaii_physics(crypto: PackCrypto, args: FixKawaiiPhysicsArgs) -> Res
                 kawaii_options_json: args.kawaii_options_json.clone(),
                 patch_default_hidden_mats: args.patch_default_hidden_mats,
                 default_hidden_material_bitmaps: args.default_hidden_material_bitmaps.clone(),
+                vanilla_reference_dir: None,
                 game_paks_dir: Some(game_paks_dir.clone()),
                 full_iostore_check: false,
                 strip: false,

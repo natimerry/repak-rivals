@@ -198,6 +198,12 @@ pub struct PackArgs {
     #[arg(long, value_parser = parse_u64_bitmap, value_delimiter = ',')]
     pub default_hidden_material_bitmaps: Vec<u64>,
 
+    /// Directory of vanilla legacy assets (e.g. from `unpack` on the game containers) at the same
+    /// relative paths as the mod. Skeletal meshes are repaired against them: missing materials,
+    /// DefaultHiddenMaterials and MaterialTag slot tags.
+    #[arg(long)]
+    pub vanilla_reference_dir: Option<PathBuf>,
+
     /// Game Paks directory used when repacking IoStore with dependencies.
     #[arg(long)]
     pub game_paks_dir: Option<PathBuf>,

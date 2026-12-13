@@ -25,6 +25,7 @@ use install_mod::install_mod_logic::pak_files::{
 use install_mod::install_mod_logic::{
     encrypt_installed_iostore_mod, fix_installed_iostore_kawaii_physics,
     patch_installed_iostore_default_hidden_materials, register_kawaii_runtime_error_sender,
+    show_mod_patch_error,
 };
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use path_clean::PathClean;
@@ -1557,6 +1558,8 @@ impl RepakModManager {
                     options_expanded: false,
                     kawaii_advanced_expanded: false,
                     default_hidden_material_patch,
+                    experimental_fixes: false,
+                    repair_inputs: None,
                     is_dir: false,
                     reader: None,
                     mod_path: pak_path.to_path_buf(),
@@ -1621,12 +1624,24 @@ impl RepakModManager {
                     result
                 }));
             }
-            if ui
+            let patch_hidden = ui
                 .add_enabled(!fix_kawaii_running, Button::new("Patch Hidden Materials"))
-                .clicked()
-            {
+                .clicked();
+            let experimental = ui
+                .add_enabled(!fix_kawaii_running, Button::new("Try experimental fixes"))
+                .on_hover_text(
+                    "Run Auto and try to repair mesh slots, broken material links and moved \
+                     textures. Updates this mod in place and respects Make backups.",
+                )
+                .clicked();
+            if patch_hidden || experimental {
+                let mode = if experimental {
+                    DefaultHiddenMaterialMode::Auto
+                } else {
+                    self.default_hidden_material_mode
+                };
                 let default_hidden_material_bitmaps = match parse_default_hidden_material_bitmaps(
-                    self.default_hidden_material_mode,
+                    mode,
                     &self.default_hidden_material_bitmap_input,
                 ) {
                     Ok(bitmaps) => bitmaps,
@@ -1652,7 +1667,8 @@ impl RepakModManager {
                         .show();
                     return;
                 };
-                let installable_mod = build_installed_iostore_mod(false, true);
+                let mut installable_mod = build_installed_iostore_mod(false, true);
+                installable_mod.experimental_fixes = experimental;
 
                 crate::install_terminal::clear_terminal();
                 self.show_fix_kawaii_terminal = true;
@@ -2261,20 +2277,16 @@ let create_button = Button::new(RichText::new("Create").color(Color32::WHITE))
 
         match worker.join() {
             Ok(Ok(())) => {
-                info!("Finished fixing installed IoStore KawaiiPhysics");
+                info!("Finished patching installed IoStore mod");
                 self.collect_pak_files();
             }
             Ok(Err(error)) => {
-                self.kawaii_runtime_state = KawaiiRuntimeUiState::Choices {
-                    error: error.clone(),
-                };
-                error!(error = %error, "Failed to fix installed IoStore KawaiiPhysics");
+                show_mod_patch_error(&error);
+                error!(error = %error, "Failed to patch installed IoStore mod");
             }
             Err(_) => {
-                self.kawaii_runtime_state = KawaiiRuntimeUiState::Choices {
-                    error: "KawaiiPhysics fix worker panicked".to_string(),
-                };
-                error!("KawaiiPhysics fix worker panicked");
+                show_mod_patch_error("Mod patch worker panicked");
+                error!("Mod patch worker panicked");
             }
         }
         self.fix_kawaii_progress.store(-255, Ordering::SeqCst);
@@ -2304,6 +2316,8 @@ let create_button = Button::new(RichText::new("Create").color(Color32::WHITE))
             options_expanded: false,
             kawaii_advanced_expanded: false,
             default_hidden_material_patch: false,
+            experimental_fixes: false,
+            repair_inputs: None,
             is_dir: false,
             editing: false,
             path_hash_seed: "00000000".to_string(),

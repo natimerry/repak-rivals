@@ -90,6 +90,7 @@ pub fn pack_dir(crypto: PackCrypto, args: PackDirArgs) -> Result<(), String> {
         kawaii_options_json: args.kawaii_options_json,
         patch_default_hidden_mats: args.patch_default_hidden_mats,
         default_hidden_material_bitmaps: args.default_hidden_material_bitmaps,
+        vanilla_reference_dir: None,
         game_paks_dir: args.game_paks_dir,
         full_iostore_check: args.full_iostore_check,
         strip: args.strip,
@@ -615,7 +616,13 @@ fn pack_raw_dir(
         retoc_compression(args.compression),
     )
     .with_obfuscation(args.obfuscate);
-    if let Some(usmap) = args.kawaii_physics_usmap.clone() {
+    // The mappings are also resolved for hidden-material and vanilla patching; those go through
+    // config.kawaii_physics_usmap below and must not turn on chain porting by themselves.
+    if let Some(usmap) = args
+        .kawaii_physics_usmap
+        .clone()
+        .filter(|_| args.kawaii_physics)
+    {
         action = action
             .with_kawaii_physics_port(usmap)
             .with_kawaii_physics_force_rebuild(!args.keep_existing_chains)
@@ -627,6 +634,9 @@ fn pack_raw_dir(
     if let Some(default_hidden_material_bitmaps) = default_hidden_material_bitmaps(args) {
         action = action
             .with_kawaii_physics_default_hidden_material_bitmaps(default_hidden_material_bitmaps);
+    }
+    if let Some(vanilla_reference_dir) = args.vanilla_reference_dir.clone() {
+        action = action.with_vanilla_reference_dir(vanilla_reference_dir);
     }
 
     tracing::info!(input = %input.display(), output = %output_dir.display(), "Packing directory into IoStore");
@@ -752,7 +762,9 @@ fn should_repack_iostore(args: &PackArgs) -> bool {
 }
 
 fn should_patch_default_hidden_mats(args: &PackArgs) -> bool {
-    args.patch_default_hidden_mats || !args.default_hidden_material_bitmaps.is_empty()
+    args.patch_default_hidden_mats
+        || !args.default_hidden_material_bitmaps.is_empty()
+        || args.vanilla_reference_dir.is_some()
 }
 
 fn default_hidden_material_bitmaps(args: &PackArgs) -> Option<Vec<u64>> {

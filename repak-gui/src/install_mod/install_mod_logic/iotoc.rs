@@ -155,7 +155,7 @@ fn should_open_fast_game_container(path: &Path) -> bool {
 }
 
 
-fn collect_fast_to_legacy_inputs(
+pub(super) fn collect_fast_to_legacy_inputs(
     mod_utocs: impl IntoIterator<Item = PathBuf>,
     game_paks_dir: &Path,
 ) -> Result<Vec<PathBuf>, repak::Error> {
@@ -296,6 +296,12 @@ pub fn convert_directory_to_iostore(
     }
     if let Some(bitmaps) = default_hidden_material_bitmaps {
         action = action.with_kawaii_physics_default_hidden_material_bitmaps(bitmaps.to_vec());
+    }
+    if let Some(inputs) = &pak.repair_inputs {
+        action = action.with_experimental_repair(
+            inputs.clone(),
+            include_bytes!("../moved-textures.tsv.gz"),
+        );
     }
 
     let mut config = Config {
@@ -484,15 +490,19 @@ pub fn to_legacy_uasset_fast(
         output_dir,
         mods_dir,
         game_paks_dir,
+        None,
         Arc::new(TracingOnlyRetocLogProvider),
     )
 }
 
+/// Like `to_legacy_uasset_fast`, but reports progress and can also extract the base-game
+/// versions of the mod's skeletal meshes into `vanilla_output_dir` for vanilla repair.
 pub fn to_legacy_uasset_fast_with_progress(
     pak: PathBuf,
     output_dir: PathBuf,
     mods_dir: PathBuf,
     game_paks_dir: PathBuf,
+    vanilla_output_dir: Option<PathBuf>,
     packed_files_count: Arc<AtomicI32>,
     phase_units: usize,
 ) -> Result<(), repak::Error> {
@@ -503,6 +513,7 @@ pub fn to_legacy_uasset_fast_with_progress(
         output_dir,
         mods_dir,
         game_paks_dir,
+        vanilla_output_dir,
         Arc::new(TracingRetocLogProvider {
             installed_assets: packed_files_count.clone(),
             base_progress,
@@ -565,6 +576,7 @@ fn to_legacy_uasset_fast_inner(
     output_dir: PathBuf,
     mods_dir: PathBuf,
     game_paks_dir: PathBuf,
+    vanilla_output_dir: Option<PathBuf>,
     log_provider: Arc<dyn retoc::LogProvider>,
 ) -> Result<(), repak::Error> {
     retoc::set_log_provider(log_provider);
@@ -601,18 +613,41 @@ fn to_legacy_uasset_fast_inner(
     let legacy_output_dir = output_dir.join(mod_stem);
     std::fs::create_dir_all(&legacy_output_dir).map_err(repak::Error::Io)?;
 
+    let mut items = Vec::new();
+    if let Some(vanilla_output_dir) = vanilla_output_dir {
+        let vanilla_filter = retoc::vanilla_reference_filters(&filter);
+        // Only the base-game containers, so the mod's own overrides are not picked up.
+        let game_inputs: Vec<PathBuf> = inputs
+            .iter()
+            .filter(|input| **input != selected_utoc)
+            .cloned()
+            .collect();
+        info!(
+            package_count = vanilla_filter.len(),
+            "Prepared vanilla reference filter"
+        );
+        if !vanilla_filter.is_empty() {
+            std::fs::create_dir_all(&vanilla_output_dir).map_err(repak::Error::Io)?;
+            items.push(ActionToLegacyBatchItem {
+                inputs: game_inputs,
+                output: vanilla_output_dir,
+                filter: vanilla_filter,
+            });
+        }
+    }
+    items.push(ActionToLegacyBatchItem {
+        inputs: vec![selected_utoc],
+        output: legacy_output_dir,
+        filter,
+    });
+
     std::thread::spawn({
-        let legacy_output_dir = legacy_output_dir.clone();
         move || {
             info!("retoc fast to-legacy started");
             retoc::action_to_legacy_batch(
                 ActionToLegacyBatch {
                     inputs,
-                    items: vec![ActionToLegacyBatchItem {
-                        inputs: vec![selected_utoc],
-                        output: legacy_output_dir,
-                        filter,
-                    }],
+                    items,
                     no_assets: false,
                     no_shaders: false,
                     no_compres_shaders: true,

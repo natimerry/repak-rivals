@@ -160,6 +160,16 @@ pub fn show_kawaii_error_dialog_if_relevant(error: &str) -> bool {
     true
 }
 
+pub(crate) fn show_mod_patch_error(error: &str) {
+    if !cfg!(test) && !show_kawaii_error_dialog_if_relevant(error) {
+        rfd::MessageDialog::new()
+            .set_level(rfd::MessageLevel::Error)
+            .set_title("Mod patch failed")
+            .set_description(error)
+            .show();
+    }
+}
+
 fn repack_iostore_via_fast_extract(
     installable_mod: &InstallableMod,
     output_mod_dir: &Path,
@@ -184,13 +194,17 @@ fn repack_iostore_via_fast_extract(
     })?;
 
     let extract_temp = tempfile::tempdir().map_err(repak::Error::Io)?;
+    let vanilla_reference_dir = (installable_mod.experimental_fixes && patch_default_hidden_materials)
+        .then(|| extract_temp.path().join("vanilla"));
+    let mod_output = extract_temp.path().join("mod");
     #[cfg(all(windows, not(debug_assertions)))]
     show_to_legacy_console();
     let extract_result = to_legacy_uasset_fast_with_progress(
         installable_mod.mod_path.clone(),
-        extract_temp.path().to_path_buf(),
+        mod_output.clone(),
         source_mods_dir.to_path_buf(),
-        chunkdir,
+        chunkdir.clone(),
+        vanilla_reference_dir.clone(),
         installed_mods_ptr.clone(),
         installable_mod.total_files,
     );
@@ -198,7 +212,7 @@ fn repack_iostore_via_fast_extract(
     close_to_legacy_console();
     extract_result?;
 
-    let extracted_dir = extract_temp.path().join(
+    let extracted_dir = mod_output.join(
         installable_mod
             .mod_path
             .file_stem()
@@ -216,10 +230,21 @@ fn repack_iostore_via_fast_extract(
     fixed_mod.default_hidden_material_patch = patch_default_hidden_materials;
     fixed_mod.mod_path = extracted_dir.clone();
     fixed_mod.reader = None;
+    let mut output = output_mod_dir.to_path_buf();
+    if let Some(vanilla_dir) = vanilla_reference_dir {
+        fixed_mod.repair_inputs = Some(retoc::RepairInputs {
+            vanilla_dir,
+            source: installable_mod.mod_path.with_extension("utoc"),
+            game: iotoc::collect_fast_to_legacy_inputs([], &chunkdir)?,
+        });
+        // Drag-and-drop can target an existing mod. Finish validation before replacing it.
+        output = extract_temp.path().join("validated");
+        std::fs::create_dir(&output).map_err(repak::Error::Io)?;
+    }
 
     convert_directory_to_iostore(
         &fixed_mod,
-        output_mod_dir.to_path_buf(),
+        output.clone(),
         extracted_dir,
         installed_mods_ptr,
         kawaii_physics_usmap.clone(),
@@ -228,6 +253,16 @@ fn repack_iostore_via_fast_extract(
         default_hidden_material_bitmaps,
     )?;
 
+    if fixed_mod.repair_inputs.is_some() {
+        let name = ensure_mod_name_suffix(&fixed_mod.mod_name);
+        copy_fixed_iostore_files(
+            &output,
+            output_mod_dir,
+            &name,
+            &output_mod_dir.join(format!("{name}.pak")),
+        )
+        .map_err(repak::Error::Io)?;
+    }
     Ok(())
 }
 
@@ -652,6 +687,57 @@ mod tests {
             assert_eq!(actual, expected);
             assert!(crate::utoc_utils::is_iostore_obfuscated(&utoc).unwrap());
         }
+    }
+
+    #[test]
+    #[ignore = "requires RETOC_BENCH_MOD, RETOC_BENCH_GAME, RETOC_BENCH_USMAP and a new RETOC_VANILLA_OUT"]
+    fn vanilla_reference_iostore_workflow() {
+        use super::*;
+        let env = |name: &str| PathBuf::from(std::env::var_os(name).expect(name));
+        let input = env("RETOC_BENCH_MOD");
+        let game = Some(env("RETOC_BENCH_GAME"));
+        let usmap = Some(env("RETOC_BENCH_USMAP"));
+        let output = env("RETOC_VANILLA_OUT");
+        std::fs::create_dir(&output).unwrap();
+        let original = crate::utoc_utils::read_utoc_package_names(&input.with_extension("utoc")).unwrap();
+        let mut installable = InstallableMod {
+            mod_name: input.file_stem().unwrap().to_string_lossy().into_owned(),
+            mod_path: input.clone(),
+            iostore: true,
+            mount_point: "../../../".into(),
+            path_hash_seed: "00000000".into(),
+            total_files: original.len(),
+            ..Default::default()
+        };
+        let progress = Arc::new(AtomicI32::new(0));
+        if std::env::var_os("RETOC_TEST_INSTALL").is_some() {
+            installable.set_experimental_fixes(true);
+            let results = install_mods_in_viewport(
+                std::slice::from_mut(&mut installable), &output, progress,
+                &AtomicBool::new(false), &game, &usmap,
+            );
+            assert!(matches!(results[0].outcome, InstallOutcome::Installed), "{results:?}");
+        } else {
+            for ext in ["pak", "utoc", "ucas"] {
+                let source = input.with_extension(ext);
+                std::fs::copy(&source, output.join(source.file_name().unwrap())).unwrap();
+            }
+            installable.mod_path = output.join(input.file_name().unwrap());
+            installable.experimental_fixes = true;
+            patch_installed_iostore_default_hidden_materials(
+                &installable, &output, progress, &game, &usmap, None, true,
+            ).unwrap();
+            for ext in ["pak", "utoc", "ucas"] {
+                let backup = output.join(format!("{}.{ext}.rebak", installable.mod_name));
+                assert_eq!(std::fs::read(backup).unwrap(), std::fs::read(input.with_extension(ext)).unwrap());
+            }
+        }
+        let utoc = output.join(format!("{}.utoc", installable.mod_name));
+        let actual = crate::utoc_utils::read_utoc_package_names(&utoc).unwrap();
+        assert!(original.iter().all(|name| actual.contains(name)));
+        assert_eq!(std::fs::read_dir(&output).unwrap().flatten()
+            .filter(|e| e.path().extension().is_some_and(|ext| ext == "pak")).count(), 1);
+        println!("Packages: {} -> {}", original.len(), actual.len());
     }
 
     #[test]

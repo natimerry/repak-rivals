@@ -1,4 +1,10 @@
 # Changelog
+## Unreleased
+- Add `Try experimental fixes` as an opt-in per IoStore mod in the install dialog and right-click menu. It repairs mesh materials, hidden flags, slot names and tags against the game, recovers identifiable mod-local imports, and redirects moved textures using [Mods No Worky](https://github.com/0xSaturno/mods-no-worky) data. Repairs are written into the mod after checking for newly unresolved imports.
+- CLI: add `pack --vanilla-reference-dir`.
+- Fix mesh material slots being misread (and corrupted on write) when a tagged slot is followed by a slot with a null or local material.
+- Fix a crash when scanning MaterialTag data containing invalid name numbers.
+
 ## Version 3.11.1
 - **Season 11:** the game's anti-cheat now checks every mod and reports encrypted/obfuscated and stripped mods. No bans yet, but don't keep them installed.
 - Add a prompt to repair encrypted mods. They are extracted and repacked without encryption, and the originals are backed up when `Make backups` is on. Also in `File -> Decryption Check` and the right-click menu (`Decrypt mod`).

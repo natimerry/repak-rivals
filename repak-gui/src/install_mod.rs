@@ -235,9 +235,9 @@ fn install_mod_row_height(mod_entry: &InstallableMod) -> f32 {
         && mod_entry.kawaii_porter
         && mod_entry.kawaii_advanced_expanded
     {
-        940.0
+        970.0
     } else {
-        340.0
+        370.0
     }
 }
 
@@ -261,12 +261,11 @@ fn render_install_mod_options(ui: &mut egui::Ui, mod_entry: &mut InstallableMod)
     ui.indent("install_mod_options", |ui| {
         ui.spacing_mut().item_spacing.y = 6.0;
         let repack_controls_enabled = !mod_entry.is_dir;
-        let porter_enabled = mod_entry.is_dir || mod_entry.repak;
-
         ui.add_enabled(
-            repack_controls_enabled && !mod_entry.is_dir,
+            repack_controls_enabled,
             Checkbox::new(&mut mod_entry.repak, "To repak"),
         );
+        let porter_enabled = mod_entry.is_dir || mod_entry.repak;
         ui.add_enabled(
             porter_enabled,
             Checkbox::new(&mut mod_entry.kawaii_porter, "Convert KawaiiPhysics"),
@@ -297,6 +296,17 @@ fn render_install_mod_options(ui: &mut egui::Ui, mod_entry: &mut InstallableMod)
                 "Patch hidden mats",
             ),
         );
+        if mod_entry.iostore && !mod_entry.is_dir {
+            let mut experimental = mod_entry.experimental_fixes
+                && mod_entry.repak
+                && mod_entry.default_hidden_material_patch;
+            ui.checkbox(&mut experimental, "Try experimental fixes")
+                .on_hover_text(
+                    "Enable To repak and Patch hidden mats for this mod, then try to repair \
+                     mesh slots, broken material links and moved textures.",
+                );
+            mod_entry.set_experimental_fixes(experimental);
+        }
         // The game no longer loads obfuscated/encrypted/stripped mods, so these
         // options are permanently disabled and forced off.
         mod_entry.obfuscated = false;
@@ -369,6 +379,7 @@ pub struct InstallableMod {
     pub options_expanded: bool,
     pub kawaii_advanced_expanded: bool,
     pub default_hidden_material_patch: bool,
+    pub experimental_fixes: bool,
     pub is_dir: bool,
     pub editing: bool,
     pub path_hash_seed: String,
@@ -391,7 +402,19 @@ pub struct InstallableMod {
     // Keeps extracted archive files alive while the install dialog/worker still references them.
     #[allow(dead_code)]
     pub extracted_archive_dir: Option<Arc<TempDir>>,
+    /// Only populated on the temporary, extracted copy of an opted-in IoStore mod.
+    pub repair_inputs: Option<retoc::RepairInputs>,
     // pub audio_mod: bool,
+}
+
+impl InstallableMod {
+    fn set_experimental_fixes(&mut self, enabled: bool) {
+        self.experimental_fixes = enabled;
+        if enabled {
+            self.repak = true;
+            self.default_hidden_material_patch = true;
+        }
+    }
 }
 
 impl Default for InstallableMod {
@@ -409,6 +432,7 @@ impl Default for InstallableMod {
             options_expanded: false,
             kawaii_advanced_expanded: false,
             default_hidden_material_patch: true,
+            experimental_fixes: false,
             is_dir: false,
             editing: false,
             path_hash_seed: "".to_string(),
@@ -421,6 +445,7 @@ impl Default for InstallableMod {
             is_archived: false,
             enabled: true,
             extracted_archive_dir: None,
+            repair_inputs: None,
         }
     }
 }

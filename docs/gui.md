@@ -54,6 +54,7 @@ after extraction.
 | `To repak` | convert legacy pak/IoStore into current output form |
 | `Kawaii porter` | apply KawaiiPhysics conversion during install |
 | `Patch hidden mats` | patch `LODInfo.DefaultHiddenMaterials` from carrier data during install |
+| `Try experimental fixes` | off by default for each IoStore mod. Checking it turns on `To repak` and `Patch hidden mats` for that row. Clearing either turns off experimental fixes. |
 | `Obfuscate` | obfuscate generated IoStore containers |
 | `Mount point` | pak mount point; usually `../../../` |
 | `Path hash seed` | pak path hash seed; usually `00000000` |
@@ -69,7 +70,8 @@ after extraction.
 | Tags | local metadata for grouping/testing/troubleshooting |
 | Extract/convert | available from selected-mod actions; IoStore needs container context |
 | Fix KawaiiPhysics | right-click an installed IoStore mod; ports KawaiiPhysics only |
-| Patch Hidden Materials | right-click an installed IoStore mod; patches `DefaultHiddenMaterials` only |
+| Patch Hidden Materials | right-click an installed IoStore mod; patches `DefaultHiddenMaterials` using the selected mode |
+| Try experimental fixes | right-click an installed IoStore mod to run Auto and experimental repairs once, in place. Honors `Make backups` and ignores the mask selector. |
 
 ## Hidden-material modes in the right-click menu:
 
@@ -78,6 +80,33 @@ after extraction.
 | `Auto` | read `LODHiddenMaterials` carrier data and inject `DefaultHiddenMaterials`; supports `MaterialTagPlugin` and `RivalsMeshMaterialManager` / `HiddenMaterialsAssetUserData` carriers |
 | `Default` | use the built-in mask preset `0x0FFF0000,0x0FFF0000,0x0EFB0000` |
 | `Custom` | show a mask text box and `Creator` button; accepts decimal or `0x` hex masks separated by comma, semicolon, or pipe |
+
+### Try experimental fixes
+
+This per-mod action requires the game Paks and a mapping file. It compares each `SK_*` mesh
+with the base-game mesh at the same path, when available.
+Slots are matched by slot name, then by material, then by name with the `MI_` prefix and numeric
+ids removed (`MI_1052001_Head` matches `MI_1052303_Head`), then by MaterialTag tags.
+
+| Fix | When |
+| --- | --- |
+| Mod-local materials and textures | a broken import has a unique match among the mod's own exports, based on surviving paths and slot or parameter names |
+| Missing materials | a placeholder import has a matching base-game slot; use that slot's material |
+| `DefaultHiddenMaterials` | the array is missing or the wrong length; it is written with one entry per mod slot, using the vanilla flags |
+| MaterialTag slot tags | a matched slot has no tags but the vanilla slot does |
+| Slot names | a slot matched by material uses a different name than vanilla; it is renamed to the vanilla name |
+
+For moved textures, Repak checks whether a game material now uses a shared texture instead of
+one supplied by the mod. For an unambiguous match on the same skin or a material referenced by
+the mod's mesh, it adds the game material to the **same mod**, redirecting the import to the
+mod texture. It skips materials the mod already supplies. The export data is copied unchanged.
+
+Repak checks the rebuilt IoStore before replacing files. If a package would be lost or a new
+object import would point at `/Engine/UnknownPackage`, the repair stops. Pre-existing broken
+references can remain when there is insufficient information to recover them.
+
+Texture move data: [Mods No Worky, `moved-textures.tsv.gz`](https://github.com/0xSaturno/mods-no-worky/blob/e371e1fa8bbc694dbb14696b08c23570b4c9a4ab/src/ModFixer.Core/Data/moved-textures.tsv.gz)
+([GPL-3.0](../LICENSE-GPL)), included unchanged in `repak-gui/src/install_mod/`.
 
 ### Mask format
 

@@ -240,6 +240,7 @@ retoc-rivals-cli pack path\to\MyModFolder --compression none
 | `--kawaii-physics-usmap <PATH>` | saved GUI config, then auto-download | mapping file |
 | `--patch-default-hidden-mats` | off | patch `LODInfo.DefaultHiddenMaterials` from carrier data |
 | `--default-hidden-material-bitmaps <MASKS>` | off | override `LODInfo.DefaultHiddenMaterials` with comma-separated per-LOD integer bitmaps |
+| `--vanilla-reference-dir <DIR>` | off | repair `SK_*` meshes against vanilla legacy assets at the same relative paths (e.g. `unpack` of the game containers). This is the mesh comparison part of the GUI's `Try experimental fixes`. |
 | `--game-paks-dir <DIR>` | saved GUI config if available | deps for repacking IoStore with KawaiiPhysics, obfuscation, or non-default compression |
 | `--full-iostore-check` | off | slow all-container dependency path |
 
