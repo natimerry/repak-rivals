@@ -993,6 +993,18 @@ impl RepakModManager {
                 });
             });
     }
+    fn show_mod_counts(&self, ui: &mut egui::Ui) {
+        let total = self.pak_files.len();
+        let enabled = self.pak_files.iter().filter(|entry| entry.enabled).count();
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new(format!("{total} total")).small().strong());
+            ui.separator();
+            ui.small(format!("{enabled} enabled"));
+            ui.separator();
+            ui.small(format!("{} disabled", total - enabled));
+        });
+    }
+
     #[instrument(skip(self, ui))]
     fn show_pak_files_in_dir(&mut self, ui: &mut egui::Ui, list_height: f32) {
         let palette = LibraryPalette::new(self.pink_theme);
@@ -1080,43 +1092,48 @@ impl RepakModManager {
                             self.selected_tag_filters.clear();
                         }
                     });
-                    ui.add_space(8.0);
-
-                    for i in 0..self.pak_files.len() {
-                        let search_query = self.mod_files_search_query.trim().to_lowercase();
-                        let pak_path = self.pak_files[i].path.clone();
-                        let pak_category = self.pak_files[i].category.clone();
-                        let pak_enabled = self.pak_files[i].enabled;
-                        let raw_name = pak_path
+                    let search_query = self.mod_files_search_query.trim().to_lowercase();
+                    let mut visible = Vec::new();
+                    for (i, entry) in self.pak_files.iter().enumerate() {
+                        if !self.selected_category_filters.is_empty()
+                            && !self.selected_category_filters.contains(&entry.category)
+                        {
+                            continue;
+                        }
+                        let tag_list = self.tags_for_mod(&entry.path);
+                        if !self.selected_tag_filters.is_empty()
+                            && !tag_list.iter().any(|tag| self.selected_tag_filters.contains(tag))
+                        {
+                            continue;
+                        }
+                        let raw_name = entry
+                            .path
                             .file_stem()
-                            .and_then(|stem| stem.to_str())
-                            .unwrap_or_default()
-                            .to_string();
-                        let display_name = normalize_mod_display_name(&raw_name.clone());
-                        let has_suffix_indicator = has_mod_suffix(&raw_name);
-                        let raw_path = pak_path.to_string_lossy().to_string();
-                        let tag_list = self.tags_for_mod(&pak_path);
+                            .and_then(|s| s.to_str())
+                            .unwrap_or_default();
+                        let display_name = normalize_mod_display_name(raw_name);
                         if !search_query.is_empty()
-                            && !raw_name.to_lowercase().contains(&search_query)
                             && !display_name.to_lowercase().contains(&search_query)
-                            && !raw_path.to_lowercase().contains(&search_query)
+                            && !entry.path.to_string_lossy().to_lowercase().contains(&search_query)
                             && !tag_list.iter().any(|tag| tag.to_lowercase().contains(&search_query))
                         {
                             continue;
                         }
-                        if !self.selected_category_filters.is_empty()
-                            && !self.selected_category_filters.contains(&pak_category)
-                        {
-                            continue;
-                        }
-                        if !self.selected_tag_filters.is_empty()
-                            && !tag_list
-                                .iter()
-                                .any(|tag| self.selected_tag_filters.contains(tag))
-                        {
-                            continue;
-                        }
+                        visible.push((i, display_name, has_mod_suffix(raw_name), tag_list));
+                    }
+                    if !search_query.is_empty()
+                        || !self.selected_category_filters.is_empty()
+                        || !self.selected_tag_filters.is_empty()
+                    {
+                        ui.small(format!("{} shown", visible.len()));
+                    }
+                    ui.add_space(8.0);
 
+                    for (i, display_name, has_suffix_indicator, tag_list) in visible {
+                        let pak_path = self.pak_files[i].path.clone();
+                        let raw_path = pak_path.to_string_lossy().into_owned();
+                        let pak_category = self.pak_files[i].category.clone();
+                        let pak_enabled = self.pak_files[i].enabled;
                         let is_iostore = self.pak_files[i].is_iostore;
                         // Stripped audio paks are plain paks on purpose and load fine.
                         let is_audio = self.pak_files[i].category == "Audio";
@@ -3831,6 +3848,7 @@ impl eframe::App for RepakModManager {
                     ui.visuals_mut().override_text_color = Some(LibraryPalette::BONE);
                 }
                 ui.heading("Installed mods");
+                self.show_mod_counts(ui);
                 ui.separator();
                 let list_height = if self.current_pak_file_idx.is_some() {
                     ui.available_height() * 0.65
@@ -4375,6 +4393,7 @@ mod tests {
         let mut app = RepakModManager {
             default_font_size: 18.0,
             show_char_details: true,
+            mod_files_search_query: "longtag".to_owned(),
             pak_files: vec![ModEntry {
                 path: path.clone(),
                 enabled: true,
@@ -4398,6 +4417,11 @@ mod tests {
             }],
             ..Default::default()
         };
+        app.pak_files.push(ModEntry {
+            path: PathBuf::from("Other.bak_repak"),
+            enabled: false,
+            ..app.pak_files[0].clone()
+        });
         let ctx = egui::Context::default();
         let mut sidebar_right = 0.0;
         let output = ctx.run(
@@ -4413,13 +4437,23 @@ mod tests {
                     .default_width(320.0)
                     .width_range(300.0..=340.0)
                     .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(14, 10)))
-                    .show(ctx, |ui| app.show_pak_files_in_dir(ui, 500.0))
+                    .show(ctx, |ui| {
+                        app.show_mod_counts(ui);
+                        app.show_pak_files_in_dir(ui, 500.0);
+                    })
                     .response
                     .rect
                     .right();
             },
         );
         assert!(sidebar_right <= 321.0, "library occupied {sidebar_right}px");
+        for label in ["2 total", "1 enabled", "1 disabled", "1 shown"] {
+            assert!(output.shapes.iter().any(|shape| {
+                matches!(&shape.shape, egui::Shape::Text(text)
+                    if text.galley.text() == label
+                        && text.pos.x + text.galley.size().x <= sidebar_right)
+            }), "Missing or clipped count: {label}");
+        }
         assert!(
             output.shapes.iter().any(|shape| {
                 matches!(&shape.shape, egui::Shape::Circle(circle)

@@ -23,6 +23,9 @@
 | Installed mods | mod list, search, category/tag filters, selected mod actions, collapsible package details |
 | Package contents | file search, path/offset/size/chunk columns, context actions. Hover over a shortened path to read it in full. |
 
+The counts under **Installed mods** cover the whole library. Search, category, and tag filters
+add a separate count of matching mods. Each IoStore set counts as one mod.
+
 ## Install Inputs
 
 | Input | GUI behavior |
@@ -39,7 +42,8 @@
 2. Confirm each install row is enabled.
 3. Check detected category/type.
 4. Adjust output name and options.
-5. Click `Install mod`.
+5. Click `Install mods`. To finish the current mod and cancel the rest, click `Stop after current mod`.
+6. Check the results for installed, failed, skipped, and cancelled mods. A failed install shows its reason and the batch continues.
 
 For IoStore inputs installed with `To repak`, progress is split across legacy
 extraction and IoStore rebuild. KawaiiPhysics and hidden-material patching run

@@ -1,9 +1,23 @@
 # Changelog
+
 ## Unreleased
-- Add `Try experimental fixes` as an opt-in per IoStore mod in the install dialog and right-click menu. It repairs mesh materials, hidden flags, slot names and tags against the game, recovers identifiable mod-local imports, and redirects moved textures using [Mods No Worky](https://github.com/0xSaturno/mods-no-worky) data. Repairs are written into the mod after checking for newly unresolved imports.
-- CLI: add `pack --vanilla-reference-dir`.
-- Fix mesh material slots being misread (and corrupted on write) when a tagged slot is followed by a slot with a null or local material.
-- Fix a crash when scanning MaterialTag data containing invalid name numbers.
+
+### Mod library and installation
+- Show total, enabled, and disabled mod counts above the list. Searching or filtering also shows how many mods match.
+- Refresh the app icon and toolbar, make package details collapsible, and fit the file table to the window as it resizes. Thanks to @tendo625 for [#59](https://github.com/natimerry/repak-rivals/pull/59) and [#60](https://github.com/natimerry/repak-rivals/pull/60).
+- Show a result for every mod in a batch, including failure reasons. A failed mod no longer stops the rest of the batch. `Stop after current mod` lets the current install finish.
+- Check for missing IoStore companion files before copying an install.
+
+### Experimental repairs
+- Enable `Try experimental fixes` for an individual IoStore mod during installation, or right-click an installed mod to repair it in place using `Auto`. The right-click action respects `Make backups`.
+- Compare mesh materials, hidden flags, slot names, and tags with the installed game. Recover identifiable links to the mod's own materials and textures, and redirect moved textures using [Mods No Worky](https://github.com/0xSaturno/mods-no-worky) data.
+- Check the rebuilt mod before replacing files. Stop if a package is lost or a new import points to `/Engine/UnknownPackage`. Existing broken links can remain if their targets are ambiguous.
+- Fix mesh corruption when a tagged slot is followed by a null or local material, and a crash when reading invalid MaterialTag name numbers.
+
+### CLI and development
+- Add `pack --vanilla-reference-dir` to compare meshes with extracted game assets.
+- Report missing IoStore companions. `pack-dir` checks for conflicting output names before writing; `unpack-dir` continues extracting complete packages. Thanks to @tendo625 for [#63](https://github.com/natimerry/repak-rivals/pull/63).
+- Correct the source build instructions, legacy PAK test fixtures, and platform-specific path tests (@tendo625, #58, #61, #62).
 
 ## Version 3.11.1
 - **Season 11:** the game's anti-cheat now checks every mod and reports encrypted/obfuscated and stripped mods. No bans yet, but don't keep them installed.
