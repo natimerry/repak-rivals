@@ -1,6 +1,5 @@
 use crate::config::{read_saved_state, retoc_config};
 use crate::source::IoStorePackage;
-use crate::util::ensure_mod_name_suffix;
 use retoc::{action_manifest, action_to_legacy_batch, ActionManifest, ActionToLegacyBatch};
 use retoc::{ActionToLegacyBatchItem, Config};
 use std::collections::HashSet;
@@ -176,15 +175,10 @@ pub fn to_legacy_outputs(
 pub fn copy_iostore_package(
     package: &IoStorePackage,
     output_dir: &Path,
-    no_mod_suffix: bool,
+    name: &str,
 ) -> Result<PathBuf, String> {
     fs::create_dir_all(output_dir)
         .map_err(|e| format!("Failed to create {}: {e}", output_dir.display()))?;
-    let name = if no_mod_suffix {
-        package.stem()
-    } else {
-        ensure_mod_name_suffix(&package.stem())
-    };
 
     for (src, ext) in [
         (&package.pak, "pak"),

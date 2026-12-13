@@ -1,7 +1,9 @@
 use crate::archive;
 use crate::cli::{UnpackArgs, UnpackDirArgs};
 use crate::iostore_ops;
-use crate::source::{classify_path, scan_directory_packages, IoStorePackage, PackageSource};
+use crate::source::{
+    classify_path, scan_directory_packages, DirectoryScan, IoStorePackage, PackageSource,
+};
 use crate::util::pak_aes_key;
 use path_clean::PathClean;
 use std::fs::{self, File};
@@ -34,14 +36,22 @@ pub fn unpack(aes_key: retoc::AesKey, args: UnpackArgs) -> Result<(), String> {
 }
 
 pub fn unpack_dir(aes_key: retoc::AesKey, args: UnpackDirArgs) -> Result<(), String> {
-    let (iostore, legacy_paks, _) = scan_directory_packages(&args.input);
-    if iostore.is_empty() && legacy_paks.is_empty() {
+    let DirectoryScan {
+        iostore,
+        legacy_paks,
+        incomplete_iostore,
+        ..
+    } = scan_directory_packages(&args.input, None);
+    if iostore.is_empty() && legacy_paks.is_empty() && incomplete_iostore.is_empty() {
         return Err(format!("No packages found below {}", args.input.display()));
     }
 
     let game_paks_dir = iostore_ops::resolve_game_paks_dir(&args.game_paks_dir)?;
     let mut success_log = Vec::new();
-    let mut failure_log = Vec::new();
+    let mut failure_log: Vec<String> = incomplete_iostore
+        .into_iter()
+        .map(|issue| issue.to_string())
+        .collect();
 
     if !iostore.is_empty() {
         match iostore_ops::to_legacy_prefixed(
@@ -60,7 +70,7 @@ pub fn unpack_dir(aes_key: retoc::AesKey, args: UnpackDirArgs) -> Result<(), Str
             }
             Err(error) => {
                 for package in &iostore {
-                    failure_log.push((package.utoc.clone(), error.clone()));
+                    failure_log.push(format!("{} - {error}", package.utoc.display()));
                 }
             }
         }
@@ -76,7 +86,7 @@ pub fn unpack_dir(aes_key: retoc::AesKey, args: UnpackDirArgs) -> Result<(), Str
         ));
         match unpack_legacy_pak_to_dir(&pak, &output) {
             Ok(()) => success_log.push((pak, output)),
-            Err(error) => failure_log.push((pak, error)),
+            Err(error) => failure_log.push(format!("{} - {error}", pak.display())),
         }
     }
 
@@ -86,8 +96,8 @@ pub fn unpack_dir(aes_key: retoc::AesKey, args: UnpackDirArgs) -> Result<(), Str
         println!("{} -> {}", src.display(), dst.display());
     }
     println!("Failed extractions: {}", failure_log.len());
-    for (path, reason) in &failure_log {
-        println!("{} - {}", path.display(), reason);
+    for reason in &failure_log {
+        println!("{reason}");
     }
 
     if failure_log.is_empty() {
