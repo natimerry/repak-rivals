@@ -1,5 +1,12 @@
 # Changelog
 
+## Version 4.3.0
+
+### Memory use
+- Fix Repak keeping several GB of RAM after scanning, fixing or installing mods. The memory is now released a few seconds after the work finishes.
+- Fix damaged assets making Repak reserve several GB while reading a few bytes of data.
+- Use less memory for the game's file list that Repak keeps between operations.
+
 ## Version 4.2.0
 
 ### Repair scanner
