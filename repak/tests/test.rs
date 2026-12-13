@@ -1,6 +1,8 @@
 #![cfg(feature = "default")]
 use byteorder::{ReadBytesExt, WriteBytesExt};
 use paste::paste;
+use repak::{PakBuilder, PakReader, Version, VersionMajor};
+use std::borrow::Cow;
 use std::io::{self, Cursor, Read, Seek, SeekFrom};
 
 /// A reader that tracks how many times bytes in the inner reader been read. Useful to check read coverage.
@@ -88,214 +90,218 @@ mod test {
     }
 }
 
-static AES_KEY: &str = "lNJbw660IOC+kU7cnVQ1oeqrXyhk4J6UAZrCBbcnp94=";
 
-fn test_read(version: repak::Version, _file_name: &str, bytes: &[u8]) {
-    use aes::cipher::KeyInit;
-    use base64::{engine::general_purpose, Engine as _};
-    let key = general_purpose::STANDARD
-        .decode(AES_KEY)
-        .as_ref()
-        .map_err(|_| repak::Error::Aes)
-        .and_then(|bytes| aes::Aes256::new_from_slice(bytes).map_err(|_| repak::Error::Aes))
-        .unwrap();
+const MOUNT_POINT: &str = "../mount/point/root/";
+const FILES: [(&str, &[u8]); 4] = [
+    (
+        "directory/nested.txt",
+        include_bytes!("pack/root/directory/nested.txt"),
+    ),
+    ("test.png", include_bytes!("pack/root/test.png")),
+    ("test.txt", include_bytes!("pack/root/test.txt")),
+    ("zeros.bin", include_bytes!("pack/root/zeros.bin")),
+];
 
-    let mut inner_reader = std::io::Cursor::new(bytes);
-    let len = inner_reader.seek(SeekFrom::End(0)).unwrap();
-    let mut reader = ReadCounter::new_size(inner_reader, len as usize);
+fn fixture_files() -> impl Iterator<Item = (&'static str, Cow<'static, [u8]>)> {
+    FILES.into_iter().map(|(path, bytes)| {
+        // Normalize text references in checkouts created before the LF attribute.
+        let contents = if path.ends_with(".txt") {
+            Cow::Owned(
+                std::str::from_utf8(bytes)
+                    .unwrap()
+                    .replace("\r\n", "\n")
+                    .into_bytes(),
+            )
+        } else {
+            Cow::Borrowed(bytes)
+        };
+        (path, contents)
+    })
+}
 
-    let pak = repak::PakBuilder::new()
-        .key(key)
-        .reader(&mut reader)
-        .unwrap();
-
-    assert_eq!(pak.mount_point(), "../mount/point/root/");
+fn assert_fixture_contents<R: Read + Seek>(pak: &PakReader, reader: &mut R, version: Version) {
     assert_eq!(pak.version(), version);
-    use std::collections::HashSet;
-    let files: HashSet<String> = HashSet::from_iter(pak.files());
+    assert_eq!(pak.mount_point(), MOUNT_POINT);
+
+    let mut paths = pak.files();
+    paths.sort_unstable();
+    let expected_paths: Vec<_> = FILES.iter().map(|(path, _)| *path).collect();
+    assert_eq!(paths, expected_paths);
+
+    for (path, expected) in fixture_files() {
+        let contents = pak.get(path, reader).unwrap();
+        assert_eq!(
+            contents.as_slice(),
+            expected.as_ref(),
+            "Incorrect contents for {path}"
+        );
+    }
+}
+
+fn test_read(version: Version, bytes: &[u8]) {
+    let mut reader = ReadCounter::new_size(Cursor::new(bytes), bytes.len());
+    let pak = PakBuilder::new().reader(&mut reader).unwrap();
+
+    assert!(!pak.encrypted_index());
+    assert_fixture_contents(&pak, &mut reader, version);
+
+    // The stock fixtures contain no unread padding.
+    assert!(reader.into_reads().iter().all(|&count| count > 0));
+}
+
+fn test_write(version: Version, bytes: &[u8]) {
+    let original = PakBuilder::new().reader(&mut Cursor::new(bytes)).unwrap();
+    let seed = original.path_hash_seed();
+    let mut writer = PakBuilder::new().writer(
+        Cursor::new(Vec::new()),
+        version,
+        MOUNT_POINT.into(),
+        seed,
+    );
+    for (path, expected) in fixture_files() {
+        writer.write_file(path, false, expected).unwrap();
+    }
+    let output = writer.write_index().unwrap().into_inner();
+
+    // Rivals writers place a 35-byte trailer before the UnrealPak footer.
+    let footer_size = version.size() as usize;
+    let footer_start = output.len() - footer_size;
+    let stock_footer_start = bytes.len() - footer_size;
+    let trailer_start = footer_start - 35;
     assert_eq!(
-        files,
-        HashSet::from_iter(
-            vec!["test.txt", "test.png", "zeros.bin", "directory/nested.txt"]
-                .into_iter()
-                .map(String::from)
-        )
+        &output[trailer_start..trailer_start + 4],
+        &[6, 0x12, 0x24, 0x20]
     );
+    assert!(
+        output[..trailer_start] == bytes[..stock_footer_start],
+        "{version:?} writer output differs from the stock data and index"
+    );
+    assert_eq!(&output[footer_start..], &bytes[stock_footer_start..]);
 
-    for file in files {
-        let mut buf = vec![];
-        let mut writer = std::io::Cursor::new(&mut buf);
-        pak.read_file(&file, &mut reader, &mut writer).unwrap();
-        match file.as_str() {
-            "test.txt" => assert_eq!(
-                buf,
-                include_bytes!("pack/root/test.txt"),
-                "test.txt incorrect contents"
-            ),
-            "test.png" => assert_eq!(
-                buf,
-                include_bytes!("pack/root/test.png"),
-                "test.png incorrect contents"
-            ),
-            "zeros.bin" => assert_eq!(
-                buf,
-                include_bytes!("pack/root/zeros.bin"),
-                "zeros.bin incorrect contents"
-            ),
-            "directory/nested.txt" => assert_eq!(
-                buf,
-                include_bytes!("pack/root/directory/nested.txt"),
-                "nested.txt incorrect contents"
-            ),
-            name => panic!("unrecognized file {}", name),
-        }
-    }
-
-    for r in reader.into_reads() {
-        // sanity check. a pak file can be constructed with a lot of dead space
-        // which wouldn't have to be read, but so far all bytes in paks generated
-        // by UnrealPak are meaningful
-        assert!(r > 0, "every byte has been read at least once");
-    }
+    let mut reader = Cursor::new(output);
+    let pak = PakBuilder::new().reader(&mut reader).unwrap();
+    assert_eq!(pak.path_hash_seed(), seed);
+    assert!(!pak.encrypted_index());
+    assert_fixture_contents(&pak, &mut reader, version);
 }
 
-fn test_write(_version: repak::Version, _file_name: &str, bytes: &[u8]) {
-    use aes::cipher::KeyInit;
-    use base64::{engine::general_purpose, Engine as _};
-    let key = general_purpose::STANDARD
-        .decode(AES_KEY)
-        .as_ref()
-        .map_err(|_| repak::Error::Aes)
-        .and_then(|bytes| aes::Aes256::new_from_slice(bytes).map_err(|_| repak::Error::Aes))
-        .unwrap();
-
-    let mut reader = std::io::Cursor::new(bytes);
-    let pak_reader = repak::PakBuilder::new()
-        .key(key)
-        .reader(&mut reader)
-        .unwrap();
-
-    let writer = Cursor::new(vec![]);
-    let mut pak_writer = repak::PakBuilder::new().writer(
-        writer,
-        pak_reader.version(),
-        pak_reader.mount_point().to_owned(),
-        Some(0x205C5A7D),
-    );
-
-    for path in pak_reader.files() {
-        let data = pak_reader.get(&path, &mut reader).unwrap();
-        pak_writer.write_file(&path, false, data).unwrap();
+fn data_end(bytes: &[u8], version: Version) -> usize {
+    let footer_start = bytes.len() - version.size() as usize;
+    let mut footer = Cursor::new(&bytes[footer_start..]);
+    if version.version_major() >= VersionMajor::EncryptionKeyGuid {
+        footer.set_position(16);
     }
-
-    assert!(pak_writer.write_index().unwrap().into_inner() == reader.into_inner());
+    footer.read_u8().unwrap(); // Encryption flag
+    assert_eq!(footer.read_u32::<byteorder::LE>().unwrap(), repak::MAGIC);
+    footer.read_u32::<byteorder::LE>().unwrap(); // Major version
+    footer.read_u64::<byteorder::LE>().unwrap().try_into().unwrap()
 }
 
-fn test_rewrite_index(_version: repak::Version, _file_name: &str, bytes: &[u8]) {
-    use aes::cipher::KeyInit;
-    use base64::{engine::general_purpose, Engine as _};
-    let key = general_purpose::STANDARD
-        .decode(AES_KEY)
-        .as_ref()
-        .map_err(|_| repak::Error::Aes)
-        .and_then(|bytes| aes::Aes256::new_from_slice(bytes).map_err(|_| repak::Error::Aes))
-        .unwrap();
-
-    let mut buf = std::io::Cursor::new(bytes.to_vec());
-    let pak_reader = repak::PakBuilder::new().key(key).reader(&mut buf).unwrap();
-
-    let rewrite = pak_reader
-        .into_pakwriter(buf)
+fn rewrite_index(pak: PakReader, bytes: &[u8]) -> Vec<u8> {
+    let version = pak.version();
+    let output = pak
+        .into_pakwriter(Cursor::new(bytes.to_vec()))
         .unwrap()
         .write_index()
         .unwrap()
         .into_inner();
-
-    assert!(bytes == rewrite);
+    let payload_end = data_end(bytes, version);
+    assert_eq!(data_end(&output, version), payload_end);
+    assert!(
+        output[..payload_end] == bytes[..payload_end],
+        "Index rewrite changed stored entries"
+    );
+    output
 }
 
-macro_rules! matrix_test {
-    ( $name:literal, ($($version:literal $exp_version:expr),* $(,)?), $compress:tt, $encrypt:tt, $encryptindex:tt, $body:tt ) => {
-        $( matrix_test_compress!($name, $version, $exp_version, $compress, $encrypt, $encryptindex, $body); )*
+fn test_rewrite_index(version: Version, bytes: &[u8]) {
+    let original = PakBuilder::new().reader(&mut Cursor::new(bytes)).unwrap();
+    let seed = original.path_hash_seed();
+    let mut reader = Cursor::new(rewrite_index(original, bytes));
+    let pak = PakBuilder::new().reader(&mut reader).unwrap();
+    assert_eq!(pak.path_hash_seed(), seed);
+    assert!(!pak.encrypted_index());
+    assert_fixture_contents(&pak, &mut reader, version);
+}
+
+fn test_key() -> aes::Aes256 {
+    use aes::cipher::KeyInit;
+    aes::Aes256::new_from_slice(&[0x2a; 32]).unwrap()
+}
+
+#[test]
+fn reads_reference_rivals_v5_with_encrypted_index_and_payload() {
+    // This V5 fixture contains one 16-byte synthetic file. Its stored bytes and
+    // index were encrypted with .NET AES using the Rivals byte ordering and the
+    // fixed test key above, independently of PakWriter.
+    let bytes: &[u8] = include_bytes!("fixtures/rivals-v5-encrypted.pak");
+    assert!(PakBuilder::new().reader(&mut Cursor::new(bytes)).is_err());
+
+    let mut reader = Cursor::new(bytes);
+    let pak = PakBuilder::new().key(test_key()).reader(&mut reader).unwrap();
+    assert_eq!(pak.version(), Version::V5);
+    assert_eq!(pak.mount_point(), "../../../RepakTests/");
+    assert!(pak.encrypted_index());
+    assert_eq!(pak.files(), ["known-answer.txt"]);
+    assert!(pak.get_file_entry("known-answer.txt").unwrap().is_encrypted());
+    assert_eq!(
+        pak.get("known-answer.txt", &mut reader).unwrap(),
+        b"rivals-pack-test"
+    );
+}
+
+#[test]
+fn rewrites_rivals_v11_encrypted_pak_with_mixed_compression() {
+    let version = Version::V11;
+    let seed = Some(0x205C5A7D);
+    let mut writer = PakBuilder::new()
+        .key(test_key())
+        .compression([repak::Compression::Zlib])
+        .writer(Cursor::new(Vec::new()), version, MOUNT_POINT.into(), seed);
+
+    for (path, expected) in fixture_files() {
+        writer.write_file(path, path == "zeros.bin", expected).unwrap();
+    }
+    let bytes = writer.write_index().unwrap().into_inner();
+    let mut reader = Cursor::new(&bytes);
+    let original = PakBuilder::new().key(test_key()).reader(&mut reader).unwrap();
+    assert_fixture_contents(&original, &mut reader, version);
+
+    let mut reader = Cursor::new(rewrite_index(original, &bytes));
+    let pak = PakBuilder::new().key(test_key()).reader(&mut reader).unwrap();
+    assert!(pak.encrypted_index());
+    assert_eq!(pak.path_hash_seed(), seed);
+    for (path, _) in FILES {
+        let entry = pak.get_file_entry(path).unwrap();
+        assert!(entry.is_encrypted(), "{path} was not encrypted");
+        assert_eq!(entry.compression_slot.is_some(), path == "zeros.bin");
+    }
+    assert_fixture_contents(&pak, &mut reader, version);
+}
+
+// The UnrealPak-generated fixtures cover the standard plaintext archive
+// layout. The encrypted tests above exercise the Rivals cipher convention.
+macro_rules! legacy_tests {
+    ($name:literal, $test:ident, $suffixes:tt) => {
+        legacy_tests!(@version $name, $test, "v5", Version::V5, $suffixes);
+        legacy_tests!(@version $name, $test, "v7", Version::V7, $suffixes);
+        legacy_tests!(@version $name, $test, "v8a", Version::V8A, $suffixes);
+        legacy_tests!(@version $name, $test, "v8b", Version::V8B, $suffixes);
+        legacy_tests!(@version $name, $test, "v9", Version::V9, $suffixes);
+        legacy_tests!(@version $name, $test, "v11", Version::V11, $suffixes);
     };
-}
-
-macro_rules! matrix_test_compress {
-    ( $name:literal, $version:literal, $exp_version:expr, ($($compress:literal),* $(,)?), $encrypt:tt, $encryptindex:tt, $body:tt ) => {
-        $( matrix_test_encrypt!($name, $version, $exp_version, $compress, $encrypt, $encryptindex, $body); )*
-    };
-}
-
-macro_rules! matrix_test_encrypt {
-    ( $name:literal, $version:literal, $exp_version:expr, $compress:literal, ($($encrypt:literal),* $(,)?), $encryptindex:tt, $body:tt ) => {
-        $( matrix_test_encryptindex!($name, $version, $exp_version, $compress, $encrypt, $encryptindex, $body); )*
-    };
-}
-
-macro_rules! matrix_test_encryptindex {
-    ( $name:literal, $version:literal, $exp_version:expr, $compress:literal, $encrypt:literal, ($($encryptindex:literal),* $(,)?), $body:tt ) => {
-        $( matrix_test_body!($name, $version, $exp_version, $compress, $encrypt, $encryptindex, $body); )*
-    };
-}
-
-macro_rules! matrix_test_body {
-    ( $name:literal, $version:literal, $exp_version:expr, $compress:literal, $encrypt:literal, $encryptindex:literal, $body:expr ) => {
-        paste! {
-            #[test]
-            fn [< test_ $name _version_ $version $compress $encrypt $encryptindex >]() {
-                $body(
-                    $exp_version,
-                    concat!("pack_", $version, $compress, $encrypt, $encryptindex, ".pak"),
-                    include_bytes!(concat!("packs/pack_", $version, $compress, $encrypt, $encryptindex, ".pak")));
+    (@version $name:literal, $test:ident, $version:literal, $expected:expr, ($($suffix:literal),+)) => {
+        $(
+            paste! {
+                #[test]
+                fn [<test_ $name _version_ $version $suffix>]() {
+                    $test($expected, include_bytes!(concat!("packs/pack_", $version, $suffix, ".pak")));
+                }
             }
-        }
+        )+
     };
 }
 
-matrix_test!(
-    "read",
-    (
-        "v5" repak::Version::V5,
-        "v7" repak::Version::V7,
-        "v8a" repak::Version::V8A,
-        "v8b" repak::Version::V8B,
-        "v9" repak::Version::V9,
-        "v11" repak::Version::V11,
-    ),
-    ("", "_compress"),
-    ("", "_encrypt"),
-    ("", "_encryptindex"),
-    test_read
-);
-
-matrix_test!(
-    "write",
-    (
-        "v5" repak::Version::V5,
-        "v7" repak::Version::V7,
-        "v8a" repak::Version::V8A,
-        "v8b" repak::Version::V8B,
-        "v9" repak::Version::V9,
-        "v11" repak::Version::V11,
-    ),
-    ("", /*"_compress"*/),
-    ("", /*"_encrypt"*/),
-    ("", /*"_encryptindex"*/),
-    test_write
-);
-
-matrix_test!(
-    "rewrite_index",
-    (
-        "v5" repak::Version::V5,
-        "v7" repak::Version::V7,
-        "v8a" repak::Version::V8A,
-        "v8b" repak::Version::V8B,
-        "v9" repak::Version::V9,
-        "v11" repak::Version::V11,
-    ),
-    ("", "_compress"),
-    ("", "_encrypt"),
-    ("", /*"_encryptindex"*/),
-    test_rewrite_index
-);
+legacy_tests!("read", test_read, ("", "_compress"));
+legacy_tests!("write", test_write, (""));
+legacy_tests!("rewrite_index", test_rewrite_index, ("", "_compress"));
