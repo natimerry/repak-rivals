@@ -1,0 +1,89 @@
+name: Beta builds
+
+on:
+  push:
+    branches: ['**']
+
+permissions:
+  contents: write
+
+jobs:
+  beta:
+    if: ${{ !github.event.deleted }}
+    runs-on: [self-hosted, Linux, X64]
+    env:
+      DOTNET_INSTALL_DIR: ${{ github.workspace }}/../.dotnet
+      CARGO_TARGET_DIR: ${{ github.workspace }}/../beta-target
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Build and publish each pushed commit
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          command -v gh
+          # On a new branch, omit inherited history but always build the tip.
+          if [[ "$BEFORE" == 0000000000000000000000000000000000000000 ]]; then
+            commits=$(git rev-list --reverse "$GITHUB_SHA" --not \
+              --exclude="origin/$GITHUB_REF_NAME" --exclude=origin/HEAD --remotes=origin)
+            commits=${commits:-$GITHUB_SHA}
+          elif git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+            commits=$(git rev-list --reverse "$BEFORE..$GITHUB_SHA")
+          else
+            # A force push may have removed the previous tip from the clone.
+            commits=$(gh api --jq '.commits[].sha' --paginate \
+              "repos/$GITHUB_REPOSITORY/compare/$BEFORE...$GITHUB_SHA?per_page=100")
+          fi
+          commits=${commits:-$GITHUB_SHA}
+
+          build() (
+            set -euo pipefail
+            sha=$1
+            tag="beta-$sha"
+            if gh release view "$tag" >/dev/null 2>&1; then
+              echo "Already published $tag"
+              exit 0
+            fi
+            git checkout --detach --force "$sha"
+            git submodule sync --recursive
+            git submodule update --init --recursive --force
+            env -u GH_TOKEN cargo build --locked --release -p repak-gui -p retoc-rivals-cli
+
+            archive="$RUNNER_TEMP/repak-rivals-linux-x64-${sha:0:12}.tar.gz"
+            tar -czf "$archive" -C "$CARGO_TARGET_DIR/release" repak-gui retoc-rivals-cli
+            {
+              printf '**Branch:** `%s` · **Commit:** [%s](%s/%s/commit/%s)\n\n' \
+                "$GITHUB_REF_NAME" "${sha:0:12}" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$sha"
+              git log -1 --format='%s' "$sha"
+              printf '\nLinux x64 · GUI and CLI\n'
+            } | gh release create "$tag" "$archive" --target "$sha" \
+              --prerelease --latest=false --title "Beta · ${sha:0:12}" --notes-file -
+            rm -f "$archive"
+          )
+
+          # Keep building later commits even if an intermediate one is broken.
+          failed=0
+          for sha in $commits; do
+            echo "::group::Build $sha"
+            set +e
+            build "$sha"
+            status=$?
+            set -e
+            echo "::endgroup::"
+            if (( status != 0 )); then
+              echo "::error::Beta build or publication failed for $sha"
+              failed=1
+            fi
+          done
+          exit "$failed"
